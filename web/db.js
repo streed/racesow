@@ -383,6 +383,19 @@ export function canonKey(simplified, _login) {
 // existing caller reaches for it through db.js.
 export { isSafeMapName, MAX_MAP_NAME } from "./mapname.js";
 
+// year_review row -> caller shape (BIGINT epochs as Numbers; payload is JSONB so
+// pg already parsed it).
+function yearReviewRow(r) {
+  return {
+    year: num(r.year),
+    windowStart: num(r.window_start),
+    windowEnd: num(r.window_end),
+    payload: r.payload,
+    generatedAt: num(r.generated_at),
+    publishedAt: r.published_at == null ? null : num(r.published_at),
+  };
+}
+
 // blog_post row -> the shape every caller sees: epoch ints as Numbers (pg hands
 // BIGINT back as a string) and a null published_at meaning "draft".
 function blogRow(r) {
@@ -3240,6 +3253,70 @@ class RaceDB {
 
   async blogDelete(id) {
     await this.pool.query("DELETE FROM blog_post WHERE id = $1", [id]);
+  }
+
+  // --- Year in review (frozen snapshots; see web/year-review.js) ------------
+  // Same draft convention as blog_post: published_at NULL = admin-only. The
+  // public reader takes no flag at all — it can only ever see published rows —
+  // so a draft cannot leak through a caller passing the wrong boolean.
+
+  // Store a snapshot. A PUBLISHED year is never overwritten (it is the frozen
+  // record); a draft is replaced freely, which is what "regenerate" means.
+  // Returns "stored" | "published-locked".
+  async yearReviewStore(year, win, payload, now = Math.floor(Date.now() / 1000)) {
+    const r = await this.pool.query(
+      `INSERT INTO year_review (year, window_start, window_end, payload, generated_at)
+       VALUES ($1, $2, $3, $4::jsonb, $5)
+       ON CONFLICT (year) DO UPDATE
+         SET window_start = EXCLUDED.window_start, window_end = EXCLUDED.window_end,
+             payload = EXCLUDED.payload, generated_at = EXCLUDED.generated_at
+       WHERE year_review.published_at IS NULL`,
+      [year, win.start, win.end, JSON.stringify(payload), now]
+    );
+    return r.rowCount ? "stored" : "published-locked";
+  }
+
+  // Admin read: the row whether or not it is published (payload included).
+  async yearReviewAdmin(year) {
+    const r = await this.one(
+      `SELECT year, window_start, window_end, payload, generated_at, published_at
+         FROM year_review WHERE year = $1`,
+      [year]
+    );
+    return r ? yearReviewRow(r) : null;
+  }
+
+  // Public read: published rows only.
+  async yearReviewPublic(year) {
+    const r = await this.one(
+      `SELECT year, window_start, window_end, payload, generated_at, published_at
+         FROM year_review WHERE year = $1 AND published_at IS NOT NULL`,
+      [year]
+    );
+    return r ? yearReviewRow(r) : null;
+  }
+
+  async yearReviewList({ drafts = false } = {}) {
+    const rows = await this.all(
+      `SELECT year, generated_at, published_at FROM year_review
+        ${drafts ? "" : "WHERE published_at IS NOT NULL"} ORDER BY year DESC`
+    );
+    return rows.map((r) => ({
+      year: num(r.year),
+      generatedAt: num(r.generated_at),
+      publishedAt: r.published_at == null ? null : num(r.published_at),
+    }));
+  }
+
+  // true when a row was flipped. Unpublishing drops the date (published_at is
+  // the flag), exactly like the blog.
+  async yearReviewSetPublished(year, on, now = Math.floor(Date.now() / 1000)) {
+    const r = await this.pool.query(
+      `UPDATE year_review SET published_at = ${on ? "COALESCE(published_at, $2)" : "NULL"}
+        WHERE year = $1`,
+      on ? [year, now] : [year]
+    );
+    return r.rowCount > 0;
   }
 
   // Published posts for the sitemap: slug + the last time the text changed.

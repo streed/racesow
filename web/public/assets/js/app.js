@@ -4721,6 +4721,31 @@ function blogDate(ts) {
 const blogTagPill = (post) =>
   `<span class="pill blogtag ${esc(post.tag || "update")}">${esc(post.tagLabel || "Update")}</span>`;
 
+async function viewYear(yearStr) {
+  loading();
+  // "/year" alone lands on the newest published report.
+  let year = parseInt(yearStr, 10);
+  if (!year) {
+    const list = await api("/year");
+    year = list.years && list.years[0] && list.years[0].year;
+    if (!year) {
+      app.innerHTML = `<div class="page-title"><span class="accent">YEAR</span> IN REVIEW</div>
+        <div class="empty">The next report is published on December 1st.</div>`;
+      return;
+    }
+  }
+  let d;
+  try {
+    d = await api("/year/" + year);
+  } catch (e) {
+    app.innerHTML = `<div class="empty">There is no ${esc(String(year))} report (yet).<br>
+      <small>Reports are published each December 1st.</small></div>`;
+    return;
+  }
+  // d.html is rendered and escaped on the server (year-review-html.js).
+  app.innerHTML = `<div class="panel">${d.html}</div>`;
+}
+
 async function viewBlog(params) {
   loading();
   const state = { offset: Math.max(0, parseInt(params.offset, 10) || 0) };
@@ -4805,6 +4830,7 @@ async function router() {
     else if (path === "/achievements") await viewAchievements();
     else if (path === "/stats") await viewStats(params);
     else if (path === "/runs") await viewRuns(params);
+    else if (path === "/year" || path.startsWith("/year/")) await viewYear(path.slice(6));
     else if (path === "/random") await viewRandom(params);
     // Exact match first, same as /tournaments: "/blog" is the index,
     // "/blog/<slug>" one post.

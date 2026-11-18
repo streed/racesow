@@ -55,6 +55,8 @@ import {
 } from "./blog.js";
 import { RULE_KINDS, WINDOWS, TIERS, validateDefinition, describeRule } from "./achievements.js";
 import { loadDeck } from "./random-deck.js";
+import { buildYearReview, upcomingYear, yearWindow, releaseAt, runYearReviewSweep } from "./year-review.js";
+import { renderYearReview } from "./year-review-html.js";
 import {
   SCORINGS,
   STATUSES as TOURNAMENT_STATUSES,
@@ -784,6 +786,27 @@ api.get("/blog", cache(120, { edge: true }), wrap(async (req, res) => {
       tagLabel: blogTagLabel(r.tag),
       publishedAt: r.publishedAt,
     })),
+  });
+}));
+
+// Year in review. Published snapshots only: yearReviewPublic() cannot return a
+// draft, so there is no flag here to get wrong. The HTML is rendered server-side
+// (one renderer shared with the admin preview) and inserted by the client.
+api.get("/year", cache(300, { edge: true }), wrap(async (_req, res) => {
+  const years = await race.yearReviewList({ drafts: false });
+  res.json({ years });
+}));
+
+api.get("/year/:year", cache(300, { edge: true }), wrap(async (req, res) => {
+  const y = parseInt(req.params.year, 10);
+  const row = Number.isInteger(y) ? await race.yearReviewPublic(y) : null;
+  if (!row) return res.status(404).json({ error: "no such year in review" });
+  res.json({
+    year: row.year,
+    publishedAt: row.publishedAt,
+    window: { start: row.windowStart, end: row.windowEnd },
+    html: renderYearReview(row.payload),
+    data: row.payload,
   });
 }));
 
@@ -1620,6 +1643,30 @@ async function sweepTournaments() {
     Sentry.captureException(e, { tags: { where: "scheduleMonthlyEdition" } }); // no-op when unconfigured
   }
 }
+// Year in review: publishes the due report at Dec 1 00:00 UTC (see
+// runYearReviewSweep). Its own timer and error boundary — nothing here may
+// stall tournament finalization, and vice versa. Idempotent across replicas.
+let yearSweepRunning = false;
+async function sweepYearReview() {
+  if (yearSweepRunning || shuttingDown) return;
+  yearSweepRunning = true;
+  try {
+    const r = await runYearReviewSweep(race);
+    if (r.action === "published") {
+      invalidate("/year");
+      invalidate("/year/" + r.year);
+      recordEvent(null, `year in review: ${r.year} published${r.errors ? ` (sections failed: ${Object.keys(r.errors).join(", ")})` : ""}`, "system", r.errors ? "warn" : "info");
+    }
+  } catch (e) {
+    recordEvent(null, `year in review: sweep failed (will retry): ${e?.message ?? e}`, "system", "error");
+    Sentry.captureException(e, { tags: { where: "sweepYearReview" } });
+  } finally {
+    yearSweepRunning = false;
+  }
+}
+const yearSweepTimer = setInterval(sweepYearReview, 5 * 60 * 1000);
+yearSweepTimer.unref();
+setTimeout(sweepYearReview, 30_000).unref();
 let tournamentSweepTimer = setInterval(sweepTournaments, TOURNAMENT_SWEEP_MS);
 tournamentSweepTimer.unref();
 setTimeout(sweepTournaments, 20_000).unref();
@@ -2993,7 +3040,7 @@ admin.get("/flags", requireAuth, wrap(async (req, res) => {
     ${quarSection}
     <h1>Open map flags</h1>
     <p class="sub">${groups.length} map${groups.length === 1 ? "" : "s"} with open reports ·
-      <a href="/admin/flags/all">history</a> · <a href="/admin/servers">servers</a>${isAdminSession(req.session) ? ` · <a href="/admin/logs">logs</a>` : ""} · <a href="/admin/blocked">blocked maps</a> · <a href="/admin/achievements">achievements</a> · <a href="/admin/tournaments">tournaments</a>${isAdminSession(req.session) ? ` · <a href="/admin/names">names</a> · <a href="/admin/motd">motd</a> · <a href="/admin/mapgen">generated maps</a> · <a href="/admin/announcements">announcements</a> · <a href="/admin/blog">blog</a>` : ""} · <a href="/admin/account">account</a></p>
+      <a href="/admin/flags/all">history</a> · <a href="/admin/servers">servers</a>${isAdminSession(req.session) ? ` · <a href="/admin/logs">logs</a>` : ""} · <a href="/admin/blocked">blocked maps</a> · <a href="/admin/achievements">achievements</a> · <a href="/admin/tournaments">tournaments</a>${isAdminSession(req.session) ? ` · <a href="/admin/names">names</a> · <a href="/admin/motd">motd</a> · <a href="/admin/mapgen">generated maps</a> · <a href="/admin/announcements">announcements</a> · <a href="/admin/blog">blog</a> · <a href="/admin/year">year in review</a>` : ""} · <a href="/admin/account">account</a></p>
     ${done}${body}`, req.session);
 }));
 
@@ -3715,6 +3762,102 @@ function blogFormHtml(req, { post = null, error = "" } = {}) {
         <a class="btn" href="/admin/blog">Cancel</a></div>
     </form>`;
 }
+
+// --- Year in review ---------------------------------------------------------
+// The preview builds the report LIVE for the window and renders it, writing
+// nothing: opening it can never publish or alter a stored snapshot. "Save as
+// draft" stores the current build (replacing any earlier DRAFT, never a
+// published row); publish/unpublish flip the public flag.
+function parseYearParam(req) {
+  const y = parseInt(req.params.year ?? req.query.year, 10);
+  return Number.isInteger(y) && y >= 2000 && y <= 2100 ? y : upcomingYear();
+}
+
+admin.get("/year", requireAdmin, wrap(async (req, res) => {
+  const rows = await race.yearReviewList({ drafts: true });
+  const next = upcomingYear();
+  const have = new Set(rows.map((r) => r.year));
+  const done = req.query.ok ? `<div class="msg ok">${escHtml(String(req.query.ok))}</div>` : "";
+  const err = req.query.err ? `<div class="msg err">${escHtml(String(req.query.err))}</div>` : "";
+  const csrf = `<input type="hidden" name="_csrf" value="${escHtml(req.session.csrf)}">`;
+  const list = rows.length
+    ? `<table><tr><th>Year</th><th>Status</th><th>Generated</th><th></th></tr>${rows.map((r) => `<tr>
+        <td><a href="/admin/year/${r.year}/preview">${r.year}</a>
+            <div class="meta">${escHtml(fmtWhen(yearWindow(r.year).start))} → ${escHtml(fmtWhen(yearWindow(r.year).end))}</div></td>
+        <td>${r.publishedAt ? `<span class="st-resolved">published ${escHtml(fmtWhen(r.publishedAt))}</span>` : `<span class="st-open">draft</span>`}</td>
+        <td>${escHtml(fmtWhen(r.generatedAt))}</td>
+        <td>
+          <a class="btn" href="/admin/year/${r.year}/saved">view saved</a>
+          <form class="inline" method="post" action="/admin/year/${r.year}/publish">${csrf}
+            <button type="submit">${r.publishedAt ? "unpublish" : "publish"}</button></form>
+          ${r.publishedAt ? `<a href="/year/${r.year}" target="_blank" rel="noopener">public ↗</a>` : ""}
+        </td></tr>`).join("")}</table>`
+    : `<div class="empty">No snapshots stored yet.</div>`;
+  sendAdmin(res, "Year in review", `<div class="crumbs"><a href="/admin/flags">← queue</a></div>
+    <h1>Year in review</h1>
+    <p class="sub">Each report covers Dec 1 → Dec 1 (UTC) and goes public automatically at
+      <b>${escHtml(fmtWhen(releaseAt(next)))}</b> (the ${next} report). Until then it is visible here only.</p>
+    ${done}${err}
+    <div class="actions" style="margin-bottom:14px">
+      <a class="btn primary" href="/admin/year/${next}/preview">Preview the ${next} report</a>
+      ${have.has(next) ? "" : `<form class="inline" method="post" action="/admin/year/${next}/generate">${csrf}
+        <button type="submit">Save current build as draft</button></form>`}
+    </div>
+    ${list}`, req.session);
+}));
+
+// Live preview: built from the tables right now, nothing stored.
+admin.get("/year/:year/preview", requireAdmin, wrap(async (req, res) => {
+  const y = parseYearParam(req);
+  const payload = await buildYearReview(race, y);
+  const errs = payload._errors
+    ? `<div class="msg err">Some sections failed to build: ${escHtml(Object.keys(payload._errors).join(", "))}</div>` : "";
+  const csrf = `<input type="hidden" name="_csrf" value="${escHtml(req.session.csrf)}">`;
+  sendAdmin(res, `${y} in review (preview)`, `<div class="crumbs"><a href="/admin/year">← year in review</a></div>
+    <div class="actions" style="margin-bottom:14px">
+      <form class="inline" method="post" action="/admin/year/${y}/generate">${csrf}
+        <button type="submit">Save this build as draft</button></form>
+      <a class="btn" href="/admin/year/${y}/preview">Refresh</a>
+      <a class="btn" href="/admin/year/${y}/preview.json">Raw JSON</a>
+    </div>${errs}
+    ${renderYearReview(payload, { preview: true })}`, req.session);
+}));
+
+admin.get("/year/:year/preview.json", requireAdmin, wrap(async (req, res) => {
+  res.json(await buildYearReview(race, parseYearParam(req)));
+}));
+
+// The stored snapshot (draft or published), as players would see it.
+admin.get("/year/:year/saved", requireAdmin, wrap(async (req, res) => {
+  const y = parseYearParam(req);
+  const row = await race.yearReviewAdmin(y);
+  if (!row) return res.redirect(303, `/admin/year?err=${encodeURIComponent("No snapshot stored for " + y)}`);
+  sendAdmin(res, `${y} in review (saved)`, `<div class="crumbs"><a href="/admin/year">← year in review</a></div>
+    ${renderYearReview(row.payload, { preview: !row.publishedAt })}`, req.session);
+}));
+
+admin.post("/year/:year/generate", requireAdmin, wrap(async (req, res) => {
+  if (!checkCsrf(req, res)) return;
+  const y = parseYearParam(req);
+  const payload = await buildYearReview(race, y);
+  const st = await race.yearReviewStore(y, yearWindow(y), payload);
+  invalidate("/year");
+  invalidate("/year/" + y);
+  res.redirect(303, st === "stored"
+    ? `/admin/year?ok=${encodeURIComponent("Draft saved for " + y)}`
+    : `/admin/year?err=${encodeURIComponent(y + " is published and frozen — unpublish it first to regenerate")}`);
+}));
+
+admin.post("/year/:year/publish", requireAdmin, wrap(async (req, res) => {
+  if (!checkCsrf(req, res)) return;
+  const y = parseYearParam(req);
+  const row = await race.yearReviewAdmin(y);
+  if (!row) return res.redirect(303, `/admin/year?err=${encodeURIComponent("Save a draft for " + y + " first")}`);
+  await race.yearReviewSetPublished(y, !row.publishedAt);
+  invalidate("/year");
+  invalidate("/year/" + y);
+  res.redirect(303, `/admin/year?ok=${encodeURIComponent(row.publishedAt ? y + " unpublished" : y + " published")}`);
+}));
 
 admin.get("/blog", requireAdmin, wrap(async (req, res) => {
   const { rows } = await race.blogList({ limit: 50, drafts: true });
@@ -5248,6 +5391,29 @@ app.get("/blog/:slug", renderLimiter, wrap(async (req, res, next) => {
   );
 }));
 
+// Published year-in-review pages get their own title/canonical; a draft or
+// unknown year falls through to the plain SPA shell (its "no report yet" view).
+app.get("/year/:year", renderLimiter, wrap(async (req, res, next) => {
+  const y = parseInt(req.params.year, 10);
+  const row = Number.isInteger(y) ? await race.yearReviewPublic(y) : null;
+  if (!row) return next();
+  const origin = siteOrigin(req);
+  const canonical = `${origin}/year/${row.year}`;
+  const t = row.payload?.totals;
+  const desc = t
+    ? `${t.players.toLocaleString("en-US")} players finished ${t.finishes.toLocaleString("en-US")} runs across ${t.maps.toLocaleString("en-US")} maps.`
+    : "A look back at the year in Racesow.";
+  sendShell(res, withOgTags([
+    ["og:site_name", "Racesow"],
+    ["og:type", "article"],
+    ["og:title", `${row.year} in review — Racesow`],
+    ["og:description", desc],
+    ["og:url", canonical],
+    ["og:image", `${origin}/assets/img/warsow-logo.png`],
+    ["twitter:card", "summary"],
+  ], canonical));
+}));
+
 // The stats card behind og:image — rendered per player, cached a few minutes.
 app.get("/og/player/:id.png", renderLimiter, wrap(async (req, res) => {
   const id = parseInt(req.params.id, 10);
@@ -5626,6 +5792,12 @@ const sitemapShard = (shard) =>
           loc: `${origin}/tournaments/${encodeURIComponent(t.slug)}`,
           lastmod: sitemapDate(t.lastmod),
           priority: "0.6",
+        })),
+        // Published year-in-review pages: one per year, a handful for ever.
+        ...(await race.yearReviewList({ drafts: false })).map((y) => ({
+          loc: `${origin}/year/${y.year}`,
+          lastmod: sitemapDate(y.publishedAt),
+          priority: "0.7",
         })),
         // Update posts ride here for the same reason tournaments do: a handful
         // of editorial pages, not rows of a growing table.
