@@ -555,6 +555,7 @@ set -- \
     +set fs_game "${FS_GAME}" \
     +set dedicated 1 \
     +set sv_http 0 \
+    +set sv_autoUpdate 0 \
     +set sv_port "${SV_PORT}" \
     +exec configs/server/server.cfg \
     +exec configs/server/env.cfg
