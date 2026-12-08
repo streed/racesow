@@ -25,7 +25,7 @@ trap 'rm -rf "${TMP}"' EXIT INT TERM
 
 echo ">> building fuzz target (ASan + UBSan)"
 g++ -std=c++11 -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g -pthread \
-    -o "${TMP}/target" "${HERE}/mirror_fuzz_target.cpp" "${MODULE}"
+    -o "${TMP}/target" "${HERE}/mirror_fuzz_target.cpp" "${MODULE}" -lcrypto
 
 echo ">> fuzzing 127.0.0.1:${PORT} — ${ITERS} datagrams, ${SECS}s"
 ASAN_OPTIONS=abort_on_error=1:halt_on_error=1 \

@@ -12,7 +12,7 @@
 # writes the FBSP v1 format Warsow loads. The tree needs GCC 14 — GCC 13 and
 # Clang 18 both reject its C++20 (designated initialisers with explicit
 # constructors; alias-template CTAD) — which is why this is Ubuntu 24.04.
-FROM ubuntu:24.04 AS q3map2
+FROM ubuntu:24.04@sha256:186072bba1b2f436cbb91ef2567abca677337cfc786c86e107d25b7072feef0c AS q3map2
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential g++-14 git ca-certificates pkg-config \
         libxml2-dev libglib2.0-dev libjpeg-dev libpng-dev zlib1g-dev \
@@ -29,7 +29,7 @@ RUN make -C nr -j"$(nproc)" CC=gcc-14 CXX=g++-14 \
         DEPENDENCIES_CHECK=off DOWNLOAD_GAMEPACKS=no binaries-q3map2 \
     && nr/install/q3map2.x86_64 --help 2>&1 | grep -q -- "-game"
 
-FROM ubuntu:24.04
+FROM ubuntu:24.04@sha256:186072bba1b2f436cbb91ef2567abca677337cfc786c86e107d25b7072feef0c
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 python3-pip ca-certificates \
         libassimp5 libglib2.0-0t64 libjpeg-turbo8 libminizip1t64 libpng16-16t64 libxml2 \

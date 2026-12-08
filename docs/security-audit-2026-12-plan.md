@@ -34,7 +34,7 @@ stricter one). Two AngelScript files and one C++ file changed.
 4. Rotate the US `RCON_PASSWORD`, `INGEST_TOKEN` and `MIRROR_SECRET` (the last
    on all four nodes in the same window — see F8).
 
-### F4: game container vs Redis/Postgres
+### F4: game container vs Redis/Postgres (ON HOLD: owner asked not to do the network change yet)
 Too coupled to change blind (EU stack, US agent stack, Warfork, TV, and
 `scripts/lib/common.sh`'s `racesow_default` assumption). Plan:
 1. Root compose: add `networks: ingest: {name: racesow_ingest}`; give `web`
@@ -49,17 +49,11 @@ Too coupled to change blind (EU stack, US agent stack, Warfork, TV, and
    and `read_only: true` with tmpfs for what the boot test shows it writes.
 Verify: `docker exec racesow-warsow-1 sh -c 'getent hosts redis'` must fail.
 
-### F8: per-peer mesh keys
-Today one `MIRROR_SECRET` signs every datagram, so any node's key (or a leaked
-key, see F2) forges any node. Deriving per-peer keys from a shared secret does
-NOT fix this: every node still holds the master. The real fix is **per-node
-signing keys**: each node signs with its own Ed25519 private key and holds only
-the other nodes' PUBLIC keys (libsodium or OpenSSL; HMAC is already linked from
-the same library). Rollout is a wire-format change: accept both signature kinds
-for one release (`MIRROR_ACCEPT_LEGACY=1`), flip all four nodes, then remove.
-Cheap interim hardening (no protocol change): clamp `durSec` in `meshvote.as`,
-make an empty secret with peers a hard error, add a nonce/seq to PASS to stop
-the ±60 s replay.
+### F8: per-node mesh keys: IMPLEMENTED
+Ed25519 per-node signatures (`RSM2`) replace the shared HMAC. Code, test and
+runbook: `docs/mesh-keys-rollout.md`, `e2e/mirror_ed25519_test.cpp`,
+`scripts/mirror-keygen.sh`. Rollout is staged (dual-stack, then signed-only,
+then delete `MIRROR_SECRET`).
 
 ### F12: mesh vote threshold; Docker vs ufw
 - Quiet-network 2-connection vote: needs distinct-IP counting in AngelScript.
@@ -70,5 +64,4 @@ the ±60 s replay.
 ### Decisions for you
 - **Moderators and tournaments: DECIDED, admin-only.** All nine `/admin/tournaments*` routes use `requireAdmin`, the nav link is hidden from moderators, and `admin.test.js` asserts 403 on each.
 - **Player identity is a nickname** (the matchmaking login is dead). DECIDED: trust-based; winners message the owner, who confirms by hand.
-- **Pin the build:** commit SHAs and checksums for the engine/AngelScript
-  clones in `server/Dockerfile` and `warfork/Dockerfile`; EOL Ubuntu 18.04 base.
+- **Build pins: DONE.** Engine repo and Warfork pinned to commit SHAs (verified after fetch), AngelScript and Warsow tarballs to SHA-256 (the check is now mandatory), every `FROM` to a digest, `npm ci` in `web/`. Still open: the compose `image:` lines for redis, nginx, postgres and atmoz/sftp are tags, not digests (pin them from what prod actually runs: `docker inspect`), and Ubuntu 18.04 is EOL (a base-image upgrade is a separate, tested change).

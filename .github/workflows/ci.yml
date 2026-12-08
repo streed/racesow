@@ -36,7 +36,7 @@ jobs:
         with:
           node-version: 20
       - name: build deps for the e2e harnesses
-        run: sudo apt-get update && sudo apt-get install -y g++ libcurl4-openssl-dev postgresql-client
+        run: sudo apt-get update && sudo apt-get install -y g++ libcurl4-openssl-dev libssl-dev postgresql-client
       - name: web unit + API tests
         run: cd web && npm install && npm test
       - name: entrypoint contract test
@@ -45,6 +45,11 @@ jobs:
         run: bash server/test/warfork-mapscan.test.sh
       - name: end-to-end pipeline (real natives -> real API)
         run: sh e2e/run.sh
+      - name: mesh per-node Ed25519 signatures
+        run: |
+          g++ -std=c++11 -O1 -g -pthread -o /tmp/mirror_ed25519_test \
+              e2e/mirror_ed25519_test.cpp server/enginepatches/g_rs_mirror.cpp -lcrypto
+          /tmp/mirror_ed25519_test
       - name: mesh parser fuzz (ASan + UBSan)
         run: sh e2e/mirror_fuzz_run.sh
       - name: API queue eviction ladder
@@ -55,7 +60,7 @@ jobs:
       - name: mesh input gates (coord range, name vs chat sanitising)
         run: |
           g++ -std=c++11 -Wall -Wextra -Wno-unused-parameter \
-              -o /tmp/mirror_sanitize_test e2e/mirror_sanitize_test.cpp -pthread
+              -o /tmp/mirror_sanitize_test e2e/mirror_sanitize_test.cpp -pthread -lcrypto
           /tmp/mirror_sanitize_test
       - name: WR-demo filename port equivalence
         run: node --test server/test/demoname.test.mjs

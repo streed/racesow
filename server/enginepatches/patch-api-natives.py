@@ -923,9 +923,9 @@ RANDOM_ENTRY = ANCHOR_ENTRY + (
 )
 patch("game/g_ascript.cpp", ANCHOR_ENTRY, RANDOM_ENTRY, "asGlobFuncs random-run entry")
 
-# --- 2. link libcurl + pthread into the game module --------------------------
+# --- 2. link libcurl + libcrypto (Ed25519 mesh signatures) + pthread into the game module --------------------------
 ANCHOR_LINK = "target_link_libraries(game PRIVATE ${ANGELSCRIPT_LIBRARY})"
-LINK = "target_link_libraries(game PRIVATE ${ANGELSCRIPT_LIBRARY} curl pthread)"
+LINK = "target_link_libraries(game PRIVATE ${ANGELSCRIPT_LIBRARY} curl crypto pthread)"
 
 patch("game/CMakeLists.txt", ANCHOR_LINK, LINK, "game curl linkage")
 

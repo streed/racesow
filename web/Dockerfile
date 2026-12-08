@@ -1,5 +1,5 @@
 # Race stats web server — Node.js API + static frontend over PostgreSQL.
-FROM node:20-bookworm-slim
+FROM node:20-bookworm-slim@sha256:6c51af7dc83f4708aaac35991306bca8f478351cfd2bda35750a62d7efcf05bb
 
 # The runtime driver is pg (pure JS). better-sqlite3 is a dependency only for
 # the one-time migrate-sqlite-to-pg.js tool, and it needs a build toolchain on
@@ -11,7 +11,7 @@ WORKDIR /app
 COPY package.json package-lock.json* ./
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 make g++ \
-    && npm install --omit=dev \
+    && npm ci --omit=dev \
     && apt-get purge -y python3 make g++ \
     && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/*

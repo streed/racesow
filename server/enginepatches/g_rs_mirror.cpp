@@ -26,6 +26,29 @@
  *         <vx vy vz> <name>" per player; name last, it may contain spaces),
  *         E = events (body: "<C|J|L> <eventseq>\t<name>\t<text>").
  *
+ * Per-node signatures ("RSM2"): the shared HMAC key means any node that holds
+ * it (or any leak of it) can forge ANY node, so the mesh now signs with
+ * Ed25519 instead:
+ *
+ *   RSM2 <sig> <ts> <seq> <type> <tag> <map>\n
+ *   <body lines>
+ *
+ *   sig   128 hex chars: Ed25519 over everything from <ts> to the end of the
+ *         datagram. Each node signs with its OWN private key and verifies a
+ *         peer against the public key configured for the tag that peer claims,
+ *         so a compromised node can speak only as itself.
+ *
+ * Keys come from the PROCESS ENVIRONMENT, never a cvar (a cvar is readable by
+ * anyone with rcon):
+ *   RS_MIRROR_SIGN_KEY          64 hex = this node's 32-byte Ed25519 seed
+ *   RS_MIRROR_PEER_KEYS         "tag=<64 hex pubkey>,tag=<64 hex pubkey>,..."
+ *   RS_MIRROR_ACCEPT_LEGACY=1   also accept RSM1 (shared-secret) datagrams
+ *   RS_MIRROR_SEND_LEGACY=1     also SEND an RSM1 copy (needs the shared secret)
+ * The two LEGACY switches exist only for a rolling upgrade, so upgraded and
+ * not-yet-upgraded nodes can still hear each other; once every node signs,
+ * both go off and the shared secret is deleted. With keys configured and
+ * ACCEPT_LEGACY unset, RSM1 and unauthenticated datagrams are dropped.
+ *
  * State ticks double as keepalive + map advertisement and are sent even with
  * zero players. Events are sent immediately and re-sent once with the next
  * state flush; receivers dedup on a per-peer eventseq window. Everything is
@@ -70,6 +93,14 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <openssl/evp.h>
+
+// <openssl/*> drags in <limits.h>, whose NAME_MAX (a filesystem constant) collides
+// with the protocol constant of the same name below.
+#ifdef NAME_MAX
+#undef NAME_MAX
+#endif
 
 namespace {
 
@@ -266,6 +297,86 @@ bool macEqual( const std::string &a, const std::string &b )
 }
 
 // ---------------------------------------------------------------------------
+// Ed25519 (OpenSSL EVP). All of this runs on the worker thread only.
+// ---------------------------------------------------------------------------
+
+bool hexDecode( const std::string &hex, unsigned char *out, size_t n )
+{
+	if( hex.size() != n * 2 )
+		return false;
+	for( size_t i = 0; i < n; i++ ) {
+		int v[2];
+		for( int k = 0; k < 2; k++ ) {
+			char c = hex[i * 2 + k];
+			if( c >= '0' && c <= '9' ) v[k] = c - '0';
+			else if( c >= 'a' && c <= 'f' ) v[k] = c - 'a' + 10;
+			else if( c >= 'A' && c <= 'F' ) v[k] = c - 'A' + 10;
+			else return false;
+		}
+		out[i] = (unsigned char)( ( v[0] << 4 ) | v[1] );
+	}
+	return true;
+}
+
+std::string hexEncode( const unsigned char *b, size_t n )
+{
+	static const char hexd[] = "0123456789abcdef";
+	std::string out;
+	out.resize( n * 2 );
+	for( size_t i = 0; i < n; i++ ) {
+		out[i * 2] = hexd[b[i] >> 4];
+		out[i * 2 + 1] = hexd[b[i] & 0xf];
+	}
+	return out;
+}
+
+// Returns 128 hex chars, or "" on failure.
+std::string edSignHex( EVP_PKEY *key, const char *msg, size_t msglen )
+{
+	EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+	if( !ctx )
+		return "";
+	unsigned char sig[64];
+	size_t siglen = sizeof( sig );
+	bool ok = EVP_DigestSignInit( ctx, nullptr, nullptr, nullptr, key ) == 1 &&
+		EVP_DigestSign( ctx, sig, &siglen, (const unsigned char *)msg, msglen ) == 1 && siglen == 64;
+	EVP_MD_CTX_free( ctx );
+	return ok ? hexEncode( sig, 64 ) : std::string();
+}
+
+bool edVerifyHex( EVP_PKEY *key, const char *msg, size_t msglen, const std::string &sigHex )
+{
+	unsigned char sig[64];
+	if( !key || !hexDecode( sigHex, sig, 64 ) )
+		return false;
+	EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+	if( !ctx )
+		return false;
+	bool ok = EVP_DigestVerifyInit( ctx, nullptr, nullptr, nullptr, key ) == 1 &&
+		EVP_DigestVerify( ctx, sig, 64, (const unsigned char *)msg, msglen ) == 1;
+	EVP_MD_CTX_free( ctx );
+	return ok;
+}
+
+EVP_PKEY *edPublicFromHex( const std::string &hex )
+{
+	unsigned char raw[32];
+	if( !hexDecode( hex, raw, 32 ) )
+		return nullptr;
+	return EVP_PKEY_new_raw_public_key( EVP_PKEY_ED25519, nullptr, raw, 32 );
+}
+
+EVP_PKEY *edPrivateFromHex( const std::string &hex )
+{
+	unsigned char raw[32];
+	if( !hexDecode( hex, raw, 32 ) )
+		return nullptr;
+	EVP_PKEY *k = EVP_PKEY_new_raw_private_key( EVP_PKEY_ED25519, nullptr, raw, 32 );
+	memset( raw, 0, sizeof( raw ) );
+	return k;
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -449,6 +560,11 @@ struct MirrorState {
 	// -- worker thread only --
 	int fd;
 	std::string tag, secret, map, peersRaw;
+	// Ed25519 mesh identity (worker thread only; see the header comment).
+	EVP_PKEY *signKey = nullptr;                 // this node's private key
+	std::map<std::string, EVP_PKEY *> peerKeys;   // tag -> that node's PUBLIC key
+	bool acceptLegacy = false, sendLegacy = false;
+	bool sigEnabled() const { return signKey && !peerKeys.empty(); }
 	int port;
 	std::vector<Peer> peers;
 	uint32_t seq, eventSeq;
@@ -590,22 +706,29 @@ void sendDatagram( MirrorState *s, char type, const std::string &body )
 	canonical.append( header, hn );
 	canonical += body;
 
-	std::string mac = s->secret.empty() ? "-" : macHex( s->secret, canonical.data(), canonical.size() );
+	// Which wire forms to emit: RSM2 (Ed25519) whenever this node has a key, and
+	// RSM1 (shared HMAC) when there is no key, or during a rolling upgrade.
+	std::string dgrams[2];
+	int nd = 0;
+	if( s->sigEnabled() ) {
+		std::string sig = edSignHex( s->signKey, canonical.data(), canonical.size() );
+		if( !sig.empty() )
+			dgrams[nd++] = "RSM2 " + sig + " " + canonical;
+	}
+	if( !s->sigEnabled() || ( s->sendLegacy && !s->secret.empty() ) ) {
+		std::string mac = s->secret.empty() ? "-" : macHex( s->secret, canonical.data(), canonical.size() );
+		dgrams[nd++] = "RSM1 " + mac + " " + canonical;
+	}
 
-	std::string dgram;
-	dgram.reserve( 5 + mac.size() + 1 + canonical.size() );
-	dgram += "RSM1 ";
-	dgram += mac;
-	dgram += ' ';
-	dgram += canonical;
-
-	for( size_t i = 0; i < s->peers.size(); i++ ) {
-		if( !s->peers[i].resolved )
-			continue;
-		// Fire-and-forget: with no mesh up these just go into the void.
-		sendto( s->fd, dgram.data(), dgram.size(), 0,
-			(const sockaddr *)&s->peers[i].addr, sizeof( s->peers[i].addr ) );
-		s->txDatagrams++;
+	for( int d = 0; d < nd; d++ ) {
+		for( size_t i = 0; i < s->peers.size(); i++ ) {
+			if( !s->peers[i].resolved )
+				continue;
+			// Fire-and-forget: with no mesh up these just go into the void.
+			sendto( s->fd, dgrams[d].data(), dgrams[d].size(), 0,
+				(const sockaddr *)&s->peers[i].addr, sizeof( s->peers[i].addr ) );
+			s->txDatagrams++;
+		}
 	}
 }
 
@@ -640,7 +763,7 @@ void workerStats( MirrorState *s )
 // Send body lines split into datagrams at line boundaries.
 void sendChunked( MirrorState *s, char type, const std::string &lines, bool alwaysSendEmpty )
 {
-	const size_t budget = DGRAM_MAX_SEND - 160; // header + mac headroom
+	const size_t budget = DGRAM_MAX_SEND - 320; // header + 128-hex signature headroom
 	if( lines.empty() ) {
 		if( alwaysSendEmpty )
 			sendDatagram( s, type, lines );
@@ -841,7 +964,9 @@ void processEventLine( MirrorState *s, PeerRt &rt, const std::string &tag, const
 
 void processDatagram( MirrorState *s, const char *buf, size_t n, const sockaddr_in &from )
 {
-	if( n < 8 || strncmp( buf, "RSM1 ", 5 ) != 0 ) {
+	const bool isV2 = n >= 8 && strncmp( buf, "RSM2 ", 5 ) == 0;
+	const bool isV1 = n >= 8 && strncmp( buf, "RSM1 ", 5 ) == 0;
+	if( !isV1 && !isV2 ) {
 		noteDrop( s );
 		return;
 	}
@@ -855,24 +980,9 @@ void processDatagram( MirrorState *s, const char *buf, size_t n, const sockaddr_
 	const char *canonical = macEnd + 1;
 	size_t canonLen = n - ( canonical - buf );
 
-	if( !s->secret.empty() ) {
-		if( mac.size() != 32 || !macEqual( mac, macHex( s->secret, canonical, canonLen ) ) ) {
-			noteDrop( s );
-			return;
-		}
-	} else {
-		// No secret: source-IP allowlist against the resolved peers (LAN/test).
-		bool known = false;
-		for( size_t i = 0; i < s->peers.size(); i++ )
-			if( s->peers[i].resolved && s->peers[i].addr.sin_addr.s_addr == from.sin_addr.s_addr )
-				known = true;
-		if( !known ) {
-			noteDrop( s );
-			return;
-		}
-	}
-
-	// Header line: <ts> <seq> <type> <tag> <map>\n
+	// Header line: <ts> <seq> <type> <tag> <map>\n  (parsed BEFORE authentication
+	// because an RSM2 signature is checked against the key of the tag it claims;
+	// nothing parsed here is trusted or acted on until the check passes.)
 	std::string canon( canonical, canonLen );
 	size_t nl = canon.find( '\n' );
 	if( nl == std::string::npos ) {
@@ -890,6 +1000,35 @@ void processDatagram( MirrorState *s, const char *buf, size_t n, const sockaddr_
 		return;
 	}
 	std::string tag = sanitizeTag( tagBuf );
+
+	if( isV2 ) {
+		// Signed form: only a node whose public key we hold, speaking as ITSELF.
+		std::map<std::string, EVP_PKEY *>::const_iterator pk = s->peerKeys.find( tag );
+		if( !s->sigEnabled() || pk == s->peerKeys.end() || mac.size() != 128 ||
+			!edVerifyHex( pk->second, canonical, canonLen, mac ) ) {
+			noteDrop( s );
+			return;
+		}
+	} else if( s->sigEnabled() && !s->acceptLegacy ) {
+		noteDrop( s ); // keys are configured: the shared-secret form no longer authenticates anyone
+		return;
+	} else if( !s->secret.empty() ) {
+		if( mac.size() != 32 || !macEqual( mac, macHex( s->secret, canonical, canonLen ) ) ) {
+			noteDrop( s );
+			return;
+		}
+	} else {
+		// No secret: source-IP allowlist against the resolved peers (LAN/test).
+		bool known = false;
+		for( size_t i = 0; i < s->peers.size(); i++ )
+			if( s->peers[i].resolved && s->peers[i].addr.sin_addr.s_addr == from.sin_addr.s_addr )
+				known = true;
+		if( !known ) {
+			noteDrop( s );
+			return;
+		}
+	}
+
 	if( tag.empty() || tag == s->tag || ( type != 'S' && type != 'E' ) ) {
 		noteDrop( s ); // includes own-tag packets: a peer list containing self must not echo
 		return;
@@ -951,6 +1090,60 @@ void processDatagram( MirrorState *s, const char *buf, size_t n, const sockaddr_
 // Worker main loop
 // ---------------------------------------------------------------------------
 
+// Read the Ed25519 identity from the process environment (never a cvar: rcon can
+// read cvars). Worker thread only; called on every config apply, idempotent.
+void loadMeshKeys( MirrorState *s )
+{
+	const char *sk = getenv( "RS_MIRROR_SIGN_KEY" );
+	const char *pk = getenv( "RS_MIRROR_PEER_KEYS" );
+	const char *al = getenv( "RS_MIRROR_ACCEPT_LEGACY" );
+	const char *sl = getenv( "RS_MIRROR_SEND_LEGACY" );
+	s->acceptLegacy = al && al[0] == '1';
+	s->sendLegacy = sl && sl[0] == '1';
+
+	if( s->signKey ) {
+		EVP_PKEY_free( s->signKey );
+		s->signKey = nullptr;
+	}
+	for( std::map<std::string, EVP_PKEY *>::iterator it = s->peerKeys.begin(); it != s->peerKeys.end(); ++it )
+		EVP_PKEY_free( it->second );
+	s->peerKeys.clear();
+
+	if( !sk || !sk[0] )
+		return; // legacy-only node
+	s->signKey = edPrivateFromHex( sk );
+	if( !s->signKey ) {
+		fprintf( stderr, "rs_mirror: RS_MIRROR_SIGN_KEY is not 64 hex chars - Ed25519 signing OFF\n" );
+		return;
+	}
+	// "tag=hex,tag=hex" (comma or space separated). Our own tag is skipped.
+	std::string list = pk ? pk : "";
+	size_t pos = 0;
+	while( pos < list.size() && s->peerKeys.size() < MAX_TAGS ) {
+		size_t end = list.find_first_of( ", \t\n", pos );
+		if( end == std::string::npos )
+			end = list.size();
+		std::string item = list.substr( pos, end - pos );
+		pos = end + 1;
+		size_t eq = item.find( '=' );
+		if( eq == std::string::npos )
+			continue;
+		std::string t = sanitizeTag( item.substr( 0, eq ).c_str() );
+		EVP_PKEY *k = edPublicFromHex( item.substr( eq + 1 ) );
+		if( t.empty() || t == s->tag || !k ) {
+			if( k ) EVP_PKEY_free( k );
+			if( t != s->tag )
+				fprintf( stderr, "rs_mirror: ignoring malformed RS_MIRROR_PEER_KEYS entry for '%s'\n", t.c_str() );
+			continue;
+		}
+		s->peerKeys[t] = k;
+	}
+	fprintf( stderr, "rs_mirror: Ed25519 signing %s (%d peer key(s)); legacy accept=%d send=%d%s\n",
+		s->sigEnabled() ? "ON" : "OFF (no peer keys)", (int)s->peerKeys.size(), (int)s->acceptLegacy,
+		(int)s->sendLegacy, s->sigEnabled() && s->acceptLegacy ? " - ROLLOUT MODE: shared-secret forgery still possible" : "" );
+}
+
+
 void workerMain( MirrorState *s )
 {
 	s->lastStatsMs = steadyMs(); // first stats line ~30s after boot
@@ -976,6 +1169,7 @@ void workerMain( MirrorState *s )
 		if( dirty ) {
 			s->tag = nTag;
 			s->secret = nSecret;
+			loadMeshKeys( s );
 			s->map = nMap;
 			bool rebind = nPort != s->port || s->fd < 0;
 			bool reresolve = nPeers != s->peersRaw;
@@ -1095,8 +1289,10 @@ void RS_MirrorConfigure( const char *tag, const char *secret, int port, const ch
 		}
 	}
 	s->cv.notify_all();
-	fprintf( stderr, "rs_mirror: configured tag=%s port=%d peers=%d (secret: %s)\n",
-		cleanTag.c_str(), port, npeers, secret && secret[0] ? "yes" : "NO - source-IP allowlist mode" );
+	const char *skEnv = getenv( "RS_MIRROR_SIGN_KEY" );
+	fprintf( stderr, "rs_mirror: configured tag=%s port=%d peers=%d (auth: %s)\n",
+		cleanTag.c_str(), port, npeers,
+		skEnv && skEnv[0] ? "Ed25519 per-node keys" : secret && secret[0] ? "shared secret (legacy)" : "NO - source-IP allowlist mode" );
 }
 
 // Begin/Player/End build one outgoing state tick; called at ~10Hz.

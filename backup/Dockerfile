@@ -6,7 +6,7 @@
 # (not the image's default postgres user) so it can always write the bind-
 # mounted /backups directory regardless of the host directory's ownership; the
 # tools it runs are plain read-only clients, so this is a client-only container.
-FROM postgres:16-alpine
+FROM postgres:16-alpine@sha256:6a388fba16e2a94d6d92bc3c435cdc2e20145add88547615b3d8fa545d703afe
 
 RUN apk add --no-cache zip
 

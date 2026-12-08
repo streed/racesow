@@ -22,6 +22,7 @@ sandbox() {
     cat > "${box}/wsw_server.x86_64" <<EOF
 #!/bin/sh
 printf '%s\n' "\$@" > "${box}/launch-args.txt"
+env | grep 'MIRROR_' > "${box}/launch-env.txt" || true
 exit 0
 EOF
     chmod +x "${box}/wsw_server.x86_64"
@@ -116,6 +117,36 @@ env -i PATH="${PATH}" HOME="${HOME}" WARSOW_DIR="${box5}" \
     timeout 3 sh "${ENTRYPOINT}" > "${box5}/entrypoint.log" 2>&1 || true
 [ -f "${box5}/launch-args.txt" ] && fail "entrypoint launched despite an injection char in MIRROR_SECRET"
 grep -qi 'ERROR' "${box5}/entrypoint.log" || fail "expected an error message for the injection char"
+
+# --- Case 5b: per-node Ed25519 mesh identity ----------------------------------
+# A malformed key, or a private key with no peer keys to verify anyone, must stop
+# the boot; a good key must reach the engine's ENVIRONMENT and never env.cfg
+# (a cvar is readable over rcon, the private key must not be).
+SEED="$(printf 'a1%.0s' $(seq 1 32))"
+PUB="$(printf 'b2%.0s' $(seq 1 32))"
+for bad in "SHORT" "$(printf 'zz%.0s' $(seq 1 32))"; do
+    BOXk="$(sandbox badkey)"
+    env -i PATH="${PATH}" HOME="${HOME}" WARSOW_DIR="${BOXk}" \
+        MIRROR_TAG="EU" MIRROR_PEERS="peer:44450" MIRROR_SIGN_KEY="${bad}" MIRROR_PEER_KEYS="US=${PUB}" \
+        timeout 3 sh "${ENTRYPOINT}" > "${BOXk}/entrypoint.log" 2>&1 || true
+    [ -f "${BOXk}/launch-args.txt" ] && fail "entrypoint launched with a malformed MIRROR_SIGN_KEY"
+    grep -qi 'MIRROR_SIGN_KEY must be' "${BOXk}/entrypoint.log" || fail "expected a MIRROR_SIGN_KEY error"
+done
+BOXn="$(sandbox nopeerkeys)"
+env -i PATH="${PATH}" HOME="${HOME}" WARSOW_DIR="${BOXn}" \
+    MIRROR_TAG="EU" MIRROR_PEERS="peer:44450" MIRROR_SIGN_KEY="${SEED}" \
+    timeout 3 sh "${ENTRYPOINT}" > "${BOXn}/entrypoint.log" 2>&1 || true
+[ -f "${BOXn}/launch-args.txt" ] && fail "entrypoint launched with a sign key and no peer keys"
+BOXg="$(sandbox goodkey)"
+env -i PATH="${PATH}" HOME="${HOME}" WARSOW_DIR="${BOXg}" \
+    MIRROR_TAG="EU" MIRROR_PEERS="peer:44450" MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="US=${PUB}" \
+    timeout 5 sh "${ENTRYPOINT}" > "${BOXg}/entrypoint.log" 2>&1 || true
+[ -f "${BOXg}/launch-args.txt" ] || fail "entrypoint did not launch with a valid sign key"
+grep -q "^RS_MIRROR_SIGN_KEY=${SEED}\$" "${BOXg}/launch-env.txt" || fail "private key must reach the engine's environment"
+grep -q "^RS_MIRROR_PEER_KEYS=US=${PUB}\$" "${BOXg}/launch-env.txt" || fail "peer keys must reach the engine's environment"
+grep -q "${SEED}" "${BOXg}/racemod/configs/server/env.cfg" && fail "the private key leaked into env.cfg (rcon-readable)"
+grep -q "^MIRROR_SIGN_KEY=" "${BOXg}/launch-env.txt" && fail "unprefixed MIRROR_SIGN_KEY must not be left in the environment"
+
 
 # --- Case 6: sv_defaultmap must never be the boot map ------------------------
 # sv_defaultmap is the engine's last resort (SV_CheckDefaultMap), and the ONLY

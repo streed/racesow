@@ -19,7 +19,7 @@
  * it rather than linking. MirrorState's constructor binds no socket and starts
  * no thread, so a stack instance is enough.
  *
- *   g++ -std=c++11 -o /tmp/ms e2e/mirror_sanitize_test.cpp -pthread && /tmp/ms
+ *   g++ -std=c++11 -o /tmp/ms e2e/mirror_sanitize_test.cpp -pthread -lcrypto && /tmp/ms
  */
 #include "../server/enginepatches/g_rs_mirror.cpp"
 

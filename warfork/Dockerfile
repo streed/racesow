@@ -22,19 +22,26 @@
 # ===========================================================================
 # Stage 1: build wf_server + the racesow game module from 2.15.1 source.
 # ===========================================================================
-FROM ubuntu:20.04 AS builder
+FROM ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214 AS builder
 ARG DEBIAN_FRONTEND=noninteractive
 # 2.15.1's own Dockerfile recipe: clang + these -dev libs; + python3 for patches.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         curl clang cmake build-essential ca-certificates git zip unzip python3 \
         libsdl2-dev libopenal-dev libvorbis-dev libtheora-dev \
-        libfreetype6-dev libcurl4-gnutls-dev \
+        libfreetype6-dev libcurl4-gnutls-dev libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
 ARG WARFORK_REPO=https://github.com/TeamForbiddenLLC/warfork-qfusion.git
+# WARFORK_REF is the human-readable release; the build trusts only the COMMIT (a tag
+# can be moved). v2.15.1 = 6228c72e... To update: review the diff, change both.
 ARG WARFORK_REF=v2.15.1
+ARG WARFORK_COMMIT=6228c72e809e2a1f8a83beaac4d3a26e04db94c3
 WORKDIR /src
-RUN git clone --depth 1 -b "${WARFORK_REF}" "${WARFORK_REPO}" .
+RUN git init -q . \
+    && git remote add origin "${WARFORK_REPO}" \
+    && git fetch -q --depth 1 origin "${WARFORK_COMMIT}" \
+    && git checkout -q FETCH_HEAD \
+    && [ "$(git rev-parse HEAD)" = "${WARFORK_COMMIT}" ]
 
 # --- (1) racesow base projectile/prejump natives (vendored from Gelmo) --------
 COPY warfork/enginepatches/g_racesow.cpp  source/game/g_racesow.cpp
@@ -213,6 +220,8 @@ RUN export CC=clang CXX=clang++ \
     && grep -q 'call.*<RS_IncrementDashes>'    /tmp/libgame.dis \
     && grep -q 'call.*<RS_IncrementWallJumps>' /tmp/libgame.dis \
     && rm -f /tmp/libgame.dis \
+    && strings "$SO" | grep -q 'RS_MIRROR_SIGN_KEY' \
+    && objdump -p "$SO" | grep -qi 'NEEDED.*libcrypto' \
     && objdump -p "$SO" | grep -qi 'NEEDED.*curl'
 
 # --- pak the base assets into basewf (no `deploy` target in 2.15.1) -----------
@@ -225,12 +234,12 @@ RUN cd assets \
 # ===========================================================================
 # Stage 2: runtime (ubuntu:20.04, matching the 2.15.1 build toolchain libs).
 # ===========================================================================
-FROM ubuntu:20.04
+FROM ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl zip unzip python3 coreutils \
         libsdl2-2.0-0 libopenal1 libvorbisfile3 libtheora0 libfreetype6 \
-        libcurl3-gnutls zlib1g \
+        libcurl3-gnutls libssl1.1 zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
 ENV WF_DIR=/warfork \

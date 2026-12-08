@@ -60,6 +60,34 @@ MIRROR_TAG=${MIRROR_TAG:-}
 # game (auto-derived from the -ws / -wf MIRROR_TAG suffix, so no per-box config).
 HOP_SERVERS="${HOP_SERVERS:-eu-ws;Racesow EU Warsow;warsow;eu.frankfurt.racesow.org:44400|us-ws;Racesow US Warsow;warsow;us.east.racesow.org:44400|eu-wf;Racesow EU Warfork;warfork;eu.frankfurt.racesow.org:44410|us-wf;Racesow US Warfork;warfork;us.east.racesow.org:44410}"
 
+# Per-node Ed25519 mesh identity (g_rs_mirror.cpp, "RSM2"). These go to the engine's
+# ENVIRONMENT and are deliberately NOT written to env.cfg: a cvar is readable by
+# anyone with rcon, the private key must not be.
+#   MIRROR_SIGN_KEY      this node's 32-byte seed, 64 hex   (scripts/mirror-keygen.sh)
+#   MIRROR_PEER_KEYS     "tag=<64 hex pubkey>,tag=<64 hex pubkey>,..." of the OTHER nodes
+#   MIRROR_ACCEPT_LEGACY / MIRROR_SEND_LEGACY = 1   rolling upgrade only (see
+#                        docs/mesh-keys-rollout.md); both off once every node signs.
+if [ -n "${MIRROR_SIGN_KEY:-}" ]; then
+    case "${MIRROR_SIGN_KEY}" in
+        *[!0-9a-fA-F]* | '') bad=1 ;;
+        *) [ "${#MIRROR_SIGN_KEY}" -eq 64 ] && bad=0 || bad=1 ;;
+    esac
+    if [ "${bad}" = 1 ]; then
+        echo ">> ERROR: MIRROR_SIGN_KEY must be exactly 64 hex characters (scripts/mirror-keygen.sh)."
+        exit 1
+    fi
+    if [ -z "${MIRROR_PEER_KEYS:-}" ]; then
+        echo ">> ERROR: MIRROR_SIGN_KEY is set but MIRROR_PEER_KEYS is empty - nobody could be verified."
+        exit 1
+    fi
+    export RS_MIRROR_SIGN_KEY="${MIRROR_SIGN_KEY}"
+    export RS_MIRROR_PEER_KEYS="${MIRROR_PEER_KEYS}"
+    export RS_MIRROR_ACCEPT_LEGACY="${MIRROR_ACCEPT_LEGACY:-0}"
+    export RS_MIRROR_SEND_LEGACY="${MIRROR_SEND_LEGACY:-0}"
+    echo ">> mesh: Ed25519 per-node signing enabled (legacy accept=${RS_MIRROR_ACCEPT_LEGACY} send=${RS_MIRROR_SEND_LEGACY})"
+fi
+unset MIRROR_SIGN_KEY
+
 # Every value below is written into env.cfg as `set <cvar> "<value>"` and exec'd by
 # the engine. A '"' or newline closes/ends the quoted token early, so whatever
 # follows runs as its own console command (a stray `quit` bootloops the server).

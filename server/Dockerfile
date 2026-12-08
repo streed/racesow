@@ -19,26 +19,34 @@
 # linked against the official AngelScript 2.29.2 (Warsow 2.1.2's ABI). See
 # Dockerfile.gamemod for the standalone/iteration version of this stage.
 # ===========================================================================
-FROM ubuntu:18.04 AS gamemod
+FROM ubuntu:18.04@sha256:152dc042452c496007f07ca9127571cb9c29697f42acbfad72324b2bb2e43c98 AS gamemod
 # The dev libraries beyond build-essential are needed only to CONFIGURE the
 # full qfusion tree for the dedicated-server build (find_package REQUIRED);
 # on Linux the engine dlopen()s them at runtime rather than linking.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential cmake git ca-certificates curl unzip python3 \
-        libcurl4-openssl-dev zlib1g-dev libogg-dev libvorbis-dev \
+        libcurl4-openssl-dev libssl-dev zlib1g-dev libogg-dev libvorbis-dev \
         libtheora-dev libfreetype6-dev libjpeg-dev libpng-dev libsdl2-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
+# Pinned to a COMMIT, not a branch: a branch moves, so the same Dockerfile would
+# build different engine code next month (and a takeover of the repo would ship
+# straight into the image). This is the tip of race-demos as of 2026-12 (upstream
+# last changed 2021-09). To update: review the diff, then change the SHA.
 ARG GAMESRC_REPO=https://github.com/DenMSC/racemod_2.1
-ARG GAMESRC_BRANCH=race-demos
-RUN git clone --depth 1 -b "${GAMESRC_BRANCH}" "${GAMESRC_REPO}" repo
+ARG GAMESRC_COMMIT=3e658a9c757ae34533a0ec1944c0d64cff20e078
+RUN git init -q repo \
+    && git -C repo remote add origin "${GAMESRC_REPO}" \
+    && git -C repo fetch -q --depth 1 origin "${GAMESRC_COMMIT}" \
+    && git -C repo checkout -q FETCH_HEAD \
+    && [ "$(git -C repo rev-parse HEAD)" = "${GAMESRC_COMMIT}" ]
 ARG ANGELSCRIPT_URL=https://www.angelcode.com/angelscript/sdk/files/angelscript_2.29.2.zip
-# Optional integrity pin (same rationale as WARSOW_SHA256 below): pass
-# --build-arg ANGELSCRIPT_SHA256=<hex> to verify the SDK zip before unpacking.
-ARG ANGELSCRIPT_SHA256=
+# Integrity pin (same rationale as WARSOW_SHA256 below). The check is mandatory:
+# an empty override fails the build instead of silently skipping verification.
+ARG ANGELSCRIPT_SHA256=c5d549bcd2d04e0dbdfdeea1e1446a34bc9dc449efe0d6fb7fabfb98ee269a8b
 RUN mkdir -p repo/libsrcs/angelscript \
     && curl -fSL "${ANGELSCRIPT_URL}" -o /tmp/as.zip \
-    && if [ -n "${ANGELSCRIPT_SHA256}" ]; then echo "${ANGELSCRIPT_SHA256}  /tmp/as.zip" | sha256sum -c -; fi \
+    && echo "${ANGELSCRIPT_SHA256}  /tmp/as.zip" | sha256sum -c - \
     && unzip -q /tmp/as.zip -d repo/libsrcs/angelscript \
     && rm -f /tmp/as.zip
 # AngelScript 2.29.2 predates GCC 5's removal of the std::has_trivial_* traits;
@@ -84,7 +92,7 @@ RUN python3 /tmp/patch-api-natives.py \
     && grep -q "asFunc_RS_ApiTourneyJoin" game/g_ascript.cpp \
     && grep -q "asFunc_RS_ApiReportDuel" game/g_ascript.cpp \
     && grep -q "asFunc_RS_ApiReportRandomRun" game/g_ascript.cpp \
-    && grep -q "curl pthread" game/CMakeLists.txt
+    && grep -q "curl crypto pthread" game/CMakeLists.txt
 
 # 7. Cross-server player mirroring: the RS_Mirror* natives (UDP mesh on a
 #    worker thread, see g_rs_mirror.cpp) let peered servers exchange live
@@ -192,6 +200,8 @@ RUN cmake -DQFUSION_GAME=Warsow -DGAME_MODULES_ONLY=ON -DCMAKE_BUILD_TYPE=Releas
     # rs_quad_fix cvar names survive stripping as trap_Cvar_Get string literals
     && strings /libgame_x86_64.so | grep -q "rs_quad_fix" \
     && strings /libgame_x86_64.so | grep -q "rs_quad_knockback_scale" \
+    && strings /libgame_x86_64.so | grep -q "RS_MIRROR_SIGN_KEY" \
+    && objdump -p /libgame_x86_64.so | grep -q "NEEDED.*libcrypto" \
     && objdump -p /libgame_x86_64.so | grep -q "NEEDED.*libcurl"
 
 # --- Patched dedicated server binary ----------------------------------------
@@ -250,7 +260,7 @@ RUN cmake -DQFUSION_GAME=Warsow -DGAME_MODULES_ONLY=OFF -DCMAKE_BUILD_TYPE=Relea
 # ===========================================================================
 # Stage 2: the Warsow 2.1.2 dedicated race server.
 # ===========================================================================
-FROM ubuntu:18.04
+FROM ubuntu:18.04@sha256:152dc042452c496007f07ca9127571cb9c29697f42acbfad72324b2bb2e43c98
 
 # The racemod source is now vendored at ./racemod/source (our fork of
 # DenMSC/wsw-race, branch racemod — see racemod/UPSTREAM) and copied into the
@@ -260,12 +270,10 @@ FROM ubuntu:18.04
 ARG RACEMOD_REPO=https://github.com/DenMSC/wsw-race.git
 ARG RACEMOD_BRANCH=racemod
 ARG WARSOW_URL=https://warsow.net/warsow-2.1.2.tar.gz
-# Optional integrity pin: --build-arg WARSOW_SHA256=<hex> verifies the tarball
-# before unpacking. warsow.net is an uncontrolled third-party host and HTTPS only
-# stops passive MITM; a host takeover could still serve a malicious tarball into
-# the image. Empty (default) keeps prior behavior; record the known-good hash
-# (sha256sum warsow-2.1.2.tar.gz) and pin it here / in CI.
-ARG WARSOW_SHA256=
+# Integrity pin, MANDATORY: warsow.net is an uncontrolled third-party host and HTTPS
+# only stops passive MITM; a host takeover could still serve a malicious tarball into
+# the image. An empty override fails the build instead of skipping the check.
+ARG WARSOW_SHA256=2c6f05b3ca365557a53013e20a7ecc424869b551c3b0e056d0e3e1c27354c21f
 
 ENV DEBIAN_FRONTEND=noninteractive \
     WARSOW_DIR=/warsow \
@@ -285,6 +293,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libstdc++6 \
         zlib1g \
         libcurl4 \
+        libssl1.1 \
         libsdl2-2.0-0 \
         libopenal1 \
         libjpeg-turbo8 \
@@ -300,7 +309,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN set -eux; \
     mkdir -p "${WARSOW_DIR}"; \
     curl -fSL "${WARSOW_URL}" -o /tmp/warsow.tar.gz; \
-    if [ -n "${WARSOW_SHA256}" ]; then echo "${WARSOW_SHA256}  /tmp/warsow.tar.gz" | sha256sum -c -; fi; \
+    echo "${WARSOW_SHA256}  /tmp/warsow.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/warsow.tar.gz -C "${WARSOW_DIR}" --strip-components=1; \
     rm -f /tmp/warsow.tar.gz; \
     cd "${WARSOW_DIR}"; \
