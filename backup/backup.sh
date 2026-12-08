@@ -145,6 +145,8 @@ pg_dump "$DATABASE_URL" \
   --exclude-table-data=public.achievement \
   --exclude-table-data=public.tournament \
   --exclude-table-data=public.tournament_auto_period \
+  --exclude-table-data=public.tournament_map \
+  --exclude-table-data=public.player_achievement \
   >> "$SQL"
 
 # 3) Sanitized game-server rows: id + name + status + counts only. token_hash
@@ -197,9 +199,16 @@ pg_dump "$DATABASE_URL" \
   printf '\n-- Sanitized achievement definitions (author/editor admin usernames stripped).\n'
   printf 'COPY public.achievement (id, slug, title, description, tier, rule, time_window, repeatable, hidden, active, created_at, updated_at) FROM stdin;\n'
   psql "$DATABASE_URL" -q -v ON_ERROR_STOP=1 \
-    -c "\\copy (SELECT id, slug, title, description, tier, rule, time_window, repeatable, hidden, active, created_at, updated_at FROM public.achievement ORDER BY id) TO STDOUT"
+    -c "\\copy (SELECT id, slug, title, description, tier, rule, time_window, repeatable, hidden, active, created_at, updated_at FROM public.achievement WHERE active AND NOT hidden ORDER BY id) TO STDOUT"
   printf '\\.\n'
   printf "SELECT pg_catalog.setval(pg_get_serial_sequence('public.achievement','id'), (SELECT COALESCE(MAX(id), 1) FROM public.achievement), (SELECT COUNT(*) > 0 FROM public.achievement));\n"
+  # Awards follow their definition: only for the definitions published above, so a
+  # hidden/inactive achievement is not recoverable from its awards either.
+  printf 'COPY public.player_achievement (id, achievement_id, player_id, period, awarded_at, finish_id, detail) FROM stdin;\n'
+  psql "$DATABASE_URL" -q -v ON_ERROR_STOP=1 \
+    -c "\\copy (SELECT pa.id, pa.achievement_id, pa.player_id, pa.period, pa.awarded_at, pa.finish_id, pa.detail FROM public.player_achievement pa JOIN public.achievement a ON a.id = pa.achievement_id WHERE a.active AND NOT a.hidden ORDER BY pa.id) TO STDOUT"
+  printf '\\.\n'
+  printf "SELECT pg_catalog.setval(pg_get_serial_sequence('public.player_achievement','id'), (SELECT COALESCE(MAX(id), 1) FROM public.player_achievement), (SELECT COUNT(*) > 0 FROM public.player_achievement));\n\n"
 } >> "$SQL"
 
 # 3e) Sanitized tournaments: the full public definition of each competition
@@ -217,7 +226,7 @@ pg_dump "$DATABASE_URL" \
   # silently stops applying — handing the edition back to the fixed-day chain
   # scheduler on the next admin save. Any human username still becomes NULL.
   psql "$DATABASE_URL" -q -v ON_ERROR_STOP=1 \
-    -c "\\copy (SELECT id, slug, name, description, starts_at, ends_at, status, scoring, join_open, repeat_every_days, repeat_gap_days, series_key, edition, finalized_at, created_at, updated_at, CASE WHEN created_by = 'auto-monthly' THEN created_by END FROM public.tournament ORDER BY id) TO STDOUT"
+    -c "\\copy (SELECT id, slug, name, description, starts_at, ends_at, status, scoring, join_open, repeat_every_days, repeat_gap_days, series_key, edition, finalized_at, created_at, updated_at, CASE WHEN created_by = 'auto-monthly' THEN created_by END FROM public.tournament WHERE status <> 'draft' ORDER BY id) TO STDOUT"
   printf '\\.\n'
   printf "SELECT pg_catalog.setval(pg_get_serial_sequence('public.tournament','id'), (SELECT COALESCE(MAX(id), 1) FROM public.tournament), (SELECT COUNT(*) > 0 FROM public.tournament));\n"
 } >> "$SQL"
@@ -232,7 +241,17 @@ pg_dump "$DATABASE_URL" \
   printf '\n-- Sanitized Monthly Cup decisions (forcing admin username stripped).\n'
   printf 'COPY public.tournament_auto_period (series_key, period, decision, tournament_id, detail, decided_at) FROM stdin;\n'
   psql "$DATABASE_URL" -q -v ON_ERROR_STOP=1 \
-    -c "\\copy (SELECT series_key, period, decision, tournament_id, detail - 'forcedBy', decided_at FROM public.tournament_auto_period ORDER BY series_key, period) TO STDOUT"
+    -c "\\copy (SELECT series_key, period, decision, tournament_id, detail - 'forcedBy', decided_at FROM public.tournament_auto_period WHERE tournament_id IS NULL OR tournament_id IN (SELECT id FROM public.tournament WHERE status <> 'draft') ORDER BY series_key, period) TO STDOUT"
+  printf '\\.\n'
+} >> "$SQL"
+
+# 3g) Tournament map pools, minus drafts: a draft's map pool is as unannounced as
+#     its name, so it follows the same status filter as the tournament rows.
+{
+  printf '\n-- Tournament map pools (draft tournaments excluded).\n'
+  printf 'COPY public.tournament_map (tournament_id, map_id, "position") FROM stdin;\n'
+  psql "$DATABASE_URL" -q -v ON_ERROR_STOP=1 \
+    -c "\\copy (SELECT tm.tournament_id, tm.map_id, tm.position FROM public.tournament_map tm JOIN public.tournament t ON t.id = tm.tournament_id WHERE t.status <> 'draft' ORDER BY tm.tournament_id, tm.position) TO STDOUT"
   printf '\\.\n'
 } >> "$SQL"
 

@@ -111,8 +111,8 @@ async function seed(pool) {
   // Achievements + tournaments: the rows are public, but each carries the admin
   // username that authored it, and an entrant row carries a live entry code.
   await pool.query(
-    `INSERT INTO achievement (slug, title, description, tier, rule, created_at, created_by)
-     VALUES ('backuptest-first', $1, 'first finish', 'bronze', '{"kind":"finishes","min":1}'::jsonb, $2, $3)`,
+    `INSERT INTO achievement (slug, title, description, tier, rule, created_at, created_by, active)
+     VALUES ('backuptest-first', $1, 'first finish', 'bronze', '{"kind":"finishes","min":1}'::jsonb, $2, $3, TRUE)`,
     [PUBLIC.achievement, now, SECRETS.achievementAuthor]
   );
   await pool.query(
@@ -120,9 +120,26 @@ async function seed(pool) {
      VALUES ((SELECT id FROM achievement WHERE slug = 'backuptest-first'), 1, $1)`,
     [now]
   );
+  // Unpublished material the PUBLIC dump must not carry: a hidden+active and an
+  // inactive achievement, and a draft tournament with a map pool.
   await pool.query(
-    `INSERT INTO tournament (slug, name, starts_at, ends_at, created_at, created_by)
-     VALUES ('backuptest-cup', $1, $2, $3, $2, $4)`,
+    `INSERT INTO achievement (slug, title, description, tier, rule, created_at, hidden, active) VALUES
+       ('backuptest-secret', 'LEAK hidden achievement', 'x', 'bronze', '{"kind":"finishes","min":1}'::jsonb, $1, TRUE, TRUE),
+       ('backuptest-inactive', 'LEAK inactive achievement', 'x', 'bronze', '{"kind":"finishes","min":1}'::jsonb, $1, FALSE, FALSE)`,
+    [now]
+  );
+  await pool.query(
+    `INSERT INTO tournament (slug, name, starts_at, ends_at, created_at, status)
+     VALUES ('backuptest-draft', 'LEAK draft tournament', $1::bigint + 40000000, $1::bigint + 40086400, $1::bigint, 'draft')`,
+    [now]
+  );
+  await pool.query(
+    `INSERT INTO tournament_map (tournament_id, map_id, position)
+     VALUES ((SELECT id FROM tournament WHERE slug = 'backuptest-draft'), 1, 0)`
+  );
+  await pool.query(
+    `INSERT INTO tournament (slug, name, starts_at, ends_at, created_at, created_by, status)
+     VALUES ('backuptest-cup', $1, $2, $3, $2, $4, 'published')`,
     [PUBLIC.tournament, now, now + 86400, SECRETS.tournamentAuthor]
   );
   const trn = `(SELECT id FROM tournament WHERE slug = 'backuptest-cup')`;
@@ -182,6 +199,8 @@ test("backup keeps race records and drops every secret", { skip: !TOOLS && "pg_d
   assert.ok(sql.includes(PUBLIC.server), "server name present");
   assert.ok(sql.includes(PUBLIC.achievement), "achievement definition present");
   assert.ok(sql.includes(PUBLIC.tournament), "tournament present");
+  assert.ok(!sql.includes("LEAK"), "hidden/inactive achievements and draft tournaments are not published");
+  assert.ok(!sql.includes("backuptest-draft"), "draft tournament slug absent");
   // Server/achievement/tournament data is re-added through sanitized column lists.
   assert.match(sql, /COPY public\.server \(id, name, status, created_at, last_seen_at, records\)/);
   assert.match(sql, /COPY public\.achievement \(id, slug, title, description, tier, rule, time_window/);
@@ -269,7 +288,17 @@ test("backup restores into an empty database with secrets absent", { skip: !TOOL
     "tournament_trophy",
     "tournament_auto_period",
   ]) {
-    const before = await srcN(`SELECT count(*) n FROM ${tbl}`);
+    // Only what the public site publishes round-trips: no draft tournaments, no
+    // hidden/inactive achievements, and nothing hanging off them.
+    const published = {
+      achievement: "SELECT count(*) n FROM achievement WHERE active AND NOT hidden",
+      player_achievement:
+        "SELECT count(*) n FROM player_achievement pa JOIN achievement a ON a.id = pa.achievement_id WHERE a.active AND NOT a.hidden",
+      tournament: "SELECT count(*) n FROM tournament WHERE status <> 'draft'",
+      tournament_map:
+        "SELECT count(*) n FROM tournament_map tm JOIN tournament t ON t.id = tm.tournament_id WHERE t.status <> 'draft'",
+    };
+    const before = await srcN(published[tbl] || `SELECT count(*) n FROM ${tbl}`);
     assert.ok(before > 0, `fixture seeded ${tbl}`);
     assert.equal(await n(`SELECT count(*) n FROM ${tbl}`), before, `${tbl} restored in full`);
   }
