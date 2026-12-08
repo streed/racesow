@@ -53,7 +53,7 @@ export function extractBsp(pk3Path, mapName) {
       const dataOff = localOff + 30 + lNameLen + lExtraLen;
       const comp = buf.subarray(dataOff, dataOff + compSize);
       try {
-        return method === 0 ? Buffer.from(comp) : zlib.inflateRawSync(comp);
+        return method === 0 ? Buffer.from(comp) : zlib.inflateRawSync(comp, { maxOutputLength: MAX_BSP_BYTES });
       } catch {
         return null;
       }
@@ -109,7 +109,7 @@ export function extractMapEntities(pk3Path) {
         const dataOff = localOff + 30 + lNameLen + lExtraLen;
         const comp = buf.subarray(dataOff, dataOff + compSize);
         try {
-          bsp = method === 0 ? Buffer.from(comp) : zlib.inflateRawSync(comp);
+          bsp = method === 0 ? Buffer.from(comp) : zlib.inflateRawSync(comp, { maxOutputLength: MAX_BSP_BYTES });
         } catch {
           bsp = null;
         }
@@ -295,6 +295,15 @@ export function renderMapBase(rgba, S, bounds, fit, geom) {
     line(rgba, S, cx, cy, ax, ay, T.cyan[0], T.cyan[1], T.cyan[2], 150);
   }
 }
+
+// A real map is tens of MB at most. Without a cap a few-KB deflate stream of zeros
+// inflates to GBs (a decompression bomb) and takes the scanner/heatmap down.
+const MAX_BSP_BYTES = 256 * 1024 * 1024;
+// A real brush has a handful of sides; the clip loop below is O(numSides^2) per
+// brush, so an uncapped count in a hostile file is a CPU hang.
+const MAX_BRUSH_SIDES = 512;
+// ...and a ceiling on total clip work so many mid-sized brushes cannot add up.
+const MAX_CLIP_WORK = 200_000_000;
 
 // --- markers: start / finish / checkpoints ----------------------------------
 // tiny 3x5 pixel font for marker labels (S, F, and digits).
@@ -530,6 +539,7 @@ export function parseSlick(buf) {
   // height, and the map's walkable XY bounds.
   const surfaces = [];
   let brushes = 0;
+  let clipWork = 0;
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (let b = 0; b < nBr; b++) {
     const o = lBr.offset + b * 12;
@@ -538,7 +548,9 @@ export function parseSlick(buf) {
     const brushShader = buf.readInt32LE(o + 8);
     // A brush with fewer than 4 sides encloses nothing; the lump is untrusted,
     // so bounds-check before indexing.
-    if (firstSide < 0 || numSides < 4 || firstSide + numSides > nBs) continue;
+    if (firstSide < 0 || numSides < 4 || numSides > MAX_BRUSH_SIDES || firstSide + numSides > nBs) continue;
+    clipWork += numSides * numSides;
+    if (clipWork > MAX_CLIP_WORK) break; // hostile file: stop, keep what we have
     if (brushShader < 0 || brushShader >= nSh) continue;
     // Only volumes a player can stand on — skips fog, water and trigger brushes.
     if (!(shContents[brushShader] & (CONTENTS_SOLID | CONTENTS_PLAYERCLIP))) continue;

@@ -96,7 +96,11 @@ export function cache(ttlSeconds, opts = {}) {
     : null;
 
   return (req, res, next) => {
-    const cacheKey = "resp:" + key(req);
+    const rawKey = key(req);
+    // Don't cache giant keys: a long random query string would store a unique
+    // Redis entry per request. Serve it uncached (the handler still runs).
+    if (rawKey.length > 300) return next();
+    const cacheKey = "resp:" + rawKey;
 
     // Wrap res.send so the edge header is applied on ANY 200 this request emits
     // (and, when Redis is up, the 200 body is stored). Used on the store path

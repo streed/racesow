@@ -170,7 +170,7 @@ export async function readPackEntry(file, entry) {
         if (dataOff + compSize > size) return null;
         const comp = Buffer.alloc(compSize);
         if (compSize) await fh.read(comp, 0, compSize, dataOff);
-        return method === 0 ? comp : zlib.inflateRawSync(comp);
+        return method === 0 ? comp : zlib.inflateRawSync(comp, { maxOutputLength: 256 * 1024 * 1024 });
       }
       p += 46 + nameLen + extraLen + commentLen;
     }

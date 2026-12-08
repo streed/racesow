@@ -16,6 +16,8 @@ import {
   simplifyName,
   hashPassword,
   verifyPassword,
+  hashPasswordAsync,
+  verifyPasswordAsync,
   FLAG_REASONS,
   DUEL_REASONS,
   PLAYTIME_WINDOWS,
@@ -123,6 +125,9 @@ const intEnv = (name, dflt) => {
 };
 const MAPGEN_PER_IDENTITY = intEnv("MAPGEN_DAILY_PER_IDENTITY", 1);
 const MAPGEN_BUDGET = intEnv("MAPGEN_DAILY_BUDGET", 40);
+// Per-NETWORK (IP only) ceiling, so rotating the User-Agent cannot mint extra
+// identities and drain MAPGEN_BUDGET. Must stay >= MAPGEN_PER_IDENTITY.
+const MAPGEN_PER_NETWORK = Math.max(MAPGEN_PER_IDENTITY, intEnv("MAPGEN_DAILY_PER_NETWORK", 3));
 const MAPGEN_DIR = process.env.MAPGEN_DIR || "/data/mapgen";
 const MAPGEN_DESC_MIN = 10;
 const MAPGEN_DESC_MAX = 500;
@@ -652,6 +657,8 @@ api.post("/mapgen", mapgenNoStore, express.json({ limit: "8kb" }), wrap(async (r
   }
   const r = await race.mapgenSubmit({
     identity: who.id,
+    netIdentity: who.netId,
+    perNetwork: MAPGEN_PER_NETWORK,
     day: who.day,
     description,
     perIdentity: MAPGEN_PER_IDENTITY,
@@ -711,6 +718,8 @@ api.post("/mapgen/spec", mapgenNoStore, express.json({ limit: "32kb" }), wrap(as
   }
   const r = await race.mapgenSubmit({
     identity: who.id,
+    netIdentity: who.netId,
+    perNetwork: MAPGEN_PER_NETWORK,
     day: who.day,
     // The title passed spec.TITLE_RE (plain words), so it is safe to show.
     description: `Built in the map editor: ${spec.title}`,
@@ -2705,7 +2714,12 @@ function parseCookies(req) {
     const i = part.indexOf("=");
     if (i < 0) continue;
     const k = part.slice(0, i).trim();
-    if (k) out[k] = decodeURIComponent(part.slice(i + 1).trim());
+    if (!k) continue;
+    const v = part.slice(i + 1).trim();
+    // A bad %-escape makes decodeURIComponent throw URIError, which used to
+    // escape as a 500 (+ a Sentry event) for any request carrying such a cookie.
+    // Keep the raw value instead; a mangled session token just won't match.
+    try { out[k] = decodeURIComponent(v); } catch { out[k] = v; }
   }
   return out;
 }
@@ -2936,7 +2950,7 @@ admin.post("/login", loginLimiter, wrap(async (req, res) => {
   const password = String((req.body && req.body.password) || "");
   const acct = username ? await race.getAdminByUsername(username) : null;
   // Always run scrypt (decoy when the account is missing) for uniform timing.
-  const ok = verifyPassword(password, acct ? acct.password_hash : DECOY_PW_HASH);
+  const ok = await verifyPasswordAsync(password, acct ? acct.password_hash : DECOY_PW_HASH);
   if (!acct || !ok) return res.redirect(303, "/admin/login?error=1");
 
   const rawToken = crypto.randomBytes(32).toString("hex");
@@ -3040,7 +3054,7 @@ admin.get("/flags", requireAuth, wrap(async (req, res) => {
     ${quarSection}
     <h1>Open map flags</h1>
     <p class="sub">${groups.length} map${groups.length === 1 ? "" : "s"} with open reports ·
-      <a href="/admin/flags/all">history</a> · <a href="/admin/servers">servers</a>${isAdminSession(req.session) ? ` · <a href="/admin/logs">logs</a>` : ""} · <a href="/admin/blocked">blocked maps</a> · <a href="/admin/achievements">achievements</a> · <a href="/admin/tournaments">tournaments</a>${isAdminSession(req.session) ? ` · <a href="/admin/names">names</a> · <a href="/admin/motd">motd</a> · <a href="/admin/mapgen">generated maps</a> · <a href="/admin/announcements">announcements</a> · <a href="/admin/blog">blog</a> · <a href="/admin/year">year in review</a>` : ""} · <a href="/admin/account">account</a></p>
+      <a href="/admin/flags/all">history</a> · <a href="/admin/servers">servers</a>${isAdminSession(req.session) ? ` · <a href="/admin/logs">logs</a>` : ""} · <a href="/admin/blocked">blocked maps</a> · <a href="/admin/achievements">achievements</a> ${isAdminSession(req.session) ? ` · <a href="/admin/tournaments">tournaments</a> · <a href="/admin/names">names</a> · <a href="/admin/motd">motd</a> · <a href="/admin/mapgen">generated maps</a> · <a href="/admin/announcements">announcements</a> · <a href="/admin/blog">blog</a> · <a href="/admin/year">year in review</a>` : ""} · <a href="/admin/account">account</a></p>
     ${done}${body}`, req.session);
 }));
 
@@ -4518,7 +4532,7 @@ function monthlyBlockWarning(startsAt, endsAt, row = null) {
     : "";
 }
 
-admin.post("/tournaments/monthly/:period/force", requireAuth, wrap(async (req, res) => {
+admin.post("/tournaments/monthly/:period/force", requireAdmin, wrap(async (req, res) => {
   if (!checkCsrf(req, res)) return;
   const period = String(req.params.period || "");
   if (!/^\d{4}-\d{2}$/.test(period))
@@ -4535,7 +4549,7 @@ admin.post("/tournaments/monthly/:period/force", requireAuth, wrap(async (req, r
   )}`);
 }));
 
-admin.get("/tournaments", requireAuth, wrap(async (req, res) => {
+admin.get("/tournaments", requireAdmin, wrap(async (req, res) => {
   const done = req.query.done ? `<div class="msg ok">${escHtml(String(req.query.done))}</div>` : "";
   const err = req.query.error ? `<div class="msg err">${escHtml(String(req.query.error))}</div>` : "";
   const monthly = await monthlyCupPanelHtml(req.session, MONTHLY_CUP);
@@ -4566,7 +4580,7 @@ admin.get("/tournaments", requireAuth, wrap(async (req, res) => {
     ${body}`, req.session);
 }));
 
-admin.get("/tournaments/new", requireAuth, wrap(async (req, res) => {
+admin.get("/tournaments/new", requireAdmin, wrap(async (req, res) => {
   const err = req.query.error ? `<div class="msg err">${escHtml(String(req.query.error))}</div>` : "";
   // Default the start to the moment the calendar is next free, so the obvious
   // action produces a non-overlapping tournament without any thought.
@@ -4592,7 +4606,7 @@ async function tournamentOverlapError(startsAt, endsAt, excludeId) {
 const TOURNAMENT_OVERLAP_RACE =
   "That window was taken while you were saving — only one tournament runs at a time. Reload and pick another slot.";
 
-admin.post("/tournaments/new", requireAuth, wrap(async (req, res) => {
+admin.post("/tournaments/new", requireAdmin, wrap(async (req, res) => {
   if (!checkCsrf(req, res)) return;
   const v = validateTournament(tournamentInput(req.body));
   if (v.error) return res.redirect(303, `/admin/tournaments/new?error=${encodeURIComponent(v.error)}`);
@@ -4609,7 +4623,7 @@ admin.post("/tournaments/new", requireAuth, wrap(async (req, res) => {
   res.redirect(303, `/admin/tournaments/${created.id}?done=${encodeURIComponent(note)}`);
 }));
 
-admin.get("/tournaments/:id", requireAuth, wrap(async (req, res) => {
+admin.get("/tournaments/:id", requireAdmin, wrap(async (req, res) => {
   const id = asInt(req.params.id);
   const t = id != null ? await race.tournamentById(id) : null;
   if (!t) return res.status(404).type("text/plain").send("No such tournament.");
@@ -4680,7 +4694,7 @@ admin.get("/tournaments/:id", requireAuth, wrap(async (req, res) => {
       : `<div class="empty">Nobody has redeemed a code yet.</div>`}`, req.session);
 }));
 
-admin.post("/tournaments/:id", requireAuth, wrap(async (req, res) => {
+admin.post("/tournaments/:id", requireAdmin, wrap(async (req, res) => {
   if (!checkCsrf(req, res)) return;
   const id = asInt(req.params.id);
   if (id == null) return res.status(400).type("text/plain").send("Bad tournament id.");
@@ -4711,7 +4725,7 @@ admin.post("/tournaments/:id", requireAuth, wrap(async (req, res) => {
   res.redirect(303, `/admin/tournaments/${id}?done=${encodeURIComponent(note)}`);
 }));
 
-admin.post("/tournaments/:id/status", requireAuth, wrap(async (req, res) => {
+admin.post("/tournaments/:id/status", requireAdmin, wrap(async (req, res) => {
   if (!checkCsrf(req, res)) return;
   const id = asInt(req.params.id);
   const status = String(req.body.status || "");
@@ -4736,7 +4750,7 @@ admin.post("/tournaments/:id/status", requireAuth, wrap(async (req, res) => {
 
 // Finalize early/by hand. The db call re-checks that the window has closed, so
 // this can never freeze a tournament that is still running.
-admin.post("/tournaments/:id/finalize", requireAuth, wrap(async (req, res) => {
+admin.post("/tournaments/:id/finalize", requireAdmin, wrap(async (req, res) => {
   if (!checkCsrf(req, res)) return;
   const id = asInt(req.params.id);
   if (id == null) return res.status(400).type("text/plain").send("Bad tournament id.");
@@ -4754,7 +4768,7 @@ admin.post("/tournaments/:id/finalize", requireAuth, wrap(async (req, res) => {
   )}`);
 }));
 
-admin.post("/tournaments/:id/delete", requireAuth, wrap(async (req, res) => {
+admin.post("/tournaments/:id/delete", requireAdmin, wrap(async (req, res) => {
   if (!checkCsrf(req, res)) return;
   const id = asInt(req.params.id);
   if (id == null) return res.status(400).type("text/plain").send("Bad tournament id.");
@@ -4796,9 +4810,9 @@ admin.post("/account/password", requireAuth, wrap(async (req, res) => {
   const next = String((req.body && req.body.next) || "");
   const confirm = String((req.body && req.body.confirm) || "");
   const acct = await race.getAdminByUsername(req.session.username);
-  if (!acct || !verifyPassword(current, acct.password_hash)) return res.redirect(303, "/admin/account?error=1");
+  if (!acct || !(await verifyPasswordAsync(current, acct.password_hash))) return res.redirect(303, "/admin/account?error=1");
   if (next.length < 10 || next !== confirm) return res.redirect(303, "/admin/account?error=mismatch");
-  await race.setAdminPassword(req.session.username, hashPassword(next));
+  await race.setAdminPassword(req.session.username, await hashPasswordAsync(next));
   // Invalidate every OTHER session for this admin, then re-issue this one so the
   // current browser stays signed in (a password change should boot stale/leaked
   // cookies but not the person doing the change).
@@ -4978,7 +4992,7 @@ admin.post("/servers/:id/rcon", requireAdmin, wrap(async (req, res) => {
     recordEvent(s.id, `rcon by ${req.session.username} BLOCKED (needs confirm): ${command}`, "rcon", "warn");
     return renderRconConsole(res, req, s, { ok: false, error: "blocked — tick the confirm box to run a disruptive command", replied: false, reply: "" }, command);
   }
-  const parsed = parseAddress(s.address);
+  const parsed = parseAddress(s.rcon_address || s.address);
   const result = parsed
     ? await sendRcon(parsed.host, parsed.port, s.rcon_password, command)
     : { ok: false, error: "bad address", replied: false, reply: "" };
@@ -5039,7 +5053,7 @@ admin.post("/servers/:id/restart", requireAuth, wrap(async (req, res) => {
     recordEvent(s.id, `restart by ${req.session.username} BLOCKED (no RCON configured)`, "rcon", "warn");
     return res.redirect(303, "/admin/servers?error=" + encodeURIComponent(`${s.name}: no RCON configured — can't restart.`));
   }
-  const parsed = parseAddress(s.address);
+  const parsed = parseAddress(s.rcon_address || s.address);
   const result = parsed
     ? await sendRcon(parsed.host, parsed.port, s.rcon_password, "quit")
     : { ok: false, error: "bad address", replied: false, reply: "" };

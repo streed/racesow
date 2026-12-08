@@ -680,6 +680,20 @@ test("moderator tier: flags + map-block + restart allowed; admin-only surface is
   assert.ok(!/href="\/admin\/motd"/.test(flagsHtml), "no MOTD link for moderator");
   assert.ok(!/href="\/admin\/announcements"/.test(flagsHtml), "no announcements link for moderator");
   assert.ok(!/href="\/admin\/logs"/.test(flagsHtml), "no logs link for moderator");
+  assert.ok(!/href="\/admin\/tournaments"/.test(flagsHtml), "no tournaments link for moderator");
+  // Tournaments carry prizes: every route is admin-only, reads and writes alike.
+  for (const p of ["/admin/tournaments", "/admin/tournaments/new", "/admin/tournaments/1"]) {
+    assert.equal((await fetch(`${base}${p}`, { headers: { cookie: mod }, redirect: "manual" })).status, 403,
+      `moderator GET ${p} is admin-only`);
+  }
+  for (const p of ["/admin/tournaments/new", "/admin/tournaments/1/delete", "/admin/tournaments/1/finalize",
+    "/admin/tournaments/1/status", "/admin/tournaments/monthly/2026-12/force"]) {
+    assert.equal((await fetch(`${base}${p}`, {
+      method: "POST", redirect: "manual",
+      headers: { cookie: mod, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({}),
+    })).status, 403, `moderator POST ${p} is admin-only`);
+  }
   assert.ok(!/href="\/admin\/mapgen"/.test(flagsHtml), "no generated-maps link for moderator");
   assert.equal((await fetch(`${base}/admin/mapgen`, { headers: { cookie: mod } })).status, 403,
     "the rating flag is admin-only");

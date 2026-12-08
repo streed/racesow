@@ -3,6 +3,7 @@
 //   node admin.js enroll "My Race Server"     # prints a one-time token
 //   node admin.js list                        # show enrolled servers + health
 //   node admin.js address <id> <host:port|->  # set/clear the Live query address
+//   node admin.js rcon-address <id> <host:port|->  # send rcon over a private/WireGuard address
 //   node admin.js rcon <id> <password|->      # set/clear the RCON password (broadcasts, maintenance, console)
 //   node admin.js broadcast "message"         # RCON-say a one-off message to all servers
 //   node admin.js maintenance <on|off> [msg]  # toggle maintenance mode + notify players (web re-broadcasts)
@@ -95,6 +96,17 @@ try {
       if (Number.isNaN(id) || !addr) throw new Error("usage: node admin.js address <serverId> <host:port | ->");
       const ok = await race.setServerAddress(id, addr === "-" ? null : addr);
       console.log(ok ? `Server #${id} address -> ${addr === "-" ? "(cleared)" : addr}` : `No server #${id}`);
+      break;
+    }
+    case "rcon-address": {
+      // Where rcon is SENT, if not the public query address: the WireGuard
+      // address of a remote game server, so the cleartext password never
+      // crosses the internet. `-` clears it (falls back to the query address).
+      const id = parseInt(args[0], 10);
+      const addr = (args[1] || "").trim();
+      if (Number.isNaN(id) || !addr) throw new Error("usage: node admin.js rcon-address <serverId> <host:port | ->");
+      const ok = await race.setServerRconAddress(id, addr === "-" ? null : addr);
+      console.log(ok ? `Server #${id} rcon address -> ${addr === "-" ? "(cleared)" : addr}` : `No server #${id}`);
       break;
     }
     case "rcon": {

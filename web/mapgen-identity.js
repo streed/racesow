@@ -153,6 +153,21 @@ export function digest(salt, ip, ua) {
     .subarray(0, DIGEST_BYTES);
 }
 
+// The same day's salt over the IP ALONE (no User-Agent). The per-identity quota
+// is keyed on IP + a fingerprint parsed from a client-supplied header, so one
+// address can mint hundreds of identities by varying the UA string. This second
+// key is what a header cannot change: a per-network ceiling above the
+// per-identity one, so two people behind one NAT still each get their map but
+// UA rotation cannot drain the site budget. The "net" tag keeps it from ever
+// colliding with a digest() value.
+export function netDigest(salt, ip) {
+  return crypto
+    .createHmac("sha256", salt)
+    .update(`mapgen-net\x00${normalizeIp(ip)}`)
+    .digest()
+    .subarray(0, DIGEST_BYTES);
+}
+
 function withTimeout(promise, ms) {
   let t;
   return Promise.race([
@@ -233,5 +248,5 @@ export function createSaltStore(env = process.env) {
 // caller must refuse the request then, never fall back to an unsalted hash.
 export async function identify(store, { ip, userAgent, nowMs = Date.now() }) {
   const { salt, day, endMs } = await store.current(nowMs);
-  return { id: digest(salt, ip, userAgent), day, resetsAt: Math.floor(endMs / 1000) };
+  return { id: digest(salt, ip, userAgent), netId: netDigest(salt, ip), day, resetsAt: Math.floor(endMs / 1000) };
 }

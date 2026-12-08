@@ -289,6 +289,31 @@ export function hashPassword(password) {
   const dk = crypto.scryptSync(String(password), salt, SCRYPT_KEYLEN);
   return `scrypt$${salt.toString("hex")}$${dk.toString("hex")}`;
 }
+// Async forms for request handlers: scryptSync blocks the single event loop for
+// tens of ms per call, so a stream of login attempts (even failing ones, which
+// still run a decoy hash) would stall every other request. The CLI keeps the
+// sync forms; the web routes use these.
+const scryptAsync = promisify(crypto.scrypt);
+export async function hashPasswordAsync(password) {
+  const salt = crypto.randomBytes(16);
+  const dk = await scryptAsync(String(password), salt, SCRYPT_KEYLEN);
+  return `scrypt$${salt.toString("hex")}$${dk.toString("hex")}`;
+}
+export async function verifyPasswordAsync(password, stored) {
+  if (typeof stored !== "string") return false;
+  const [scheme, saltHex, hashHex] = stored.split("$");
+  if (scheme !== "scrypt" || !saltHex || !hashHex) return false;
+  const salt = Buffer.from(saltHex, "hex");
+  const expected = Buffer.from(hashHex, "hex");
+  if (!salt.length || !expected.length) return false;
+  let dk;
+  try {
+    dk = await scryptAsync(String(password), salt, expected.length);
+  } catch {
+    return false;
+  }
+  return dk.length === expected.length && crypto.timingSafeEqual(dk, expected);
+}
 export function verifyPassword(password, stored) {
   if (typeof stored !== "string") return false;
   const [scheme, saltHex, hashHex] = stored.split("$");
@@ -1051,10 +1076,17 @@ class RaceDB {
     return r.rowCount > 0;
   }
 
+  // Set (or clear, with null) where rcon is sent: a private/tunnel address that
+  // differs from the public query address. See the rcon_address migration.
+  async setServerRconAddress(id, address) {
+    const r = await this.pool.query("UPDATE server SET rcon_address = $1 WHERE id = $2", [address || null, id]);
+    return r.rowCount > 0;
+  }
+
   // One server's full admin row, including the RCON secret + address. Admin-only.
   async serverById(id) {
     const row = await this.one(
-      `SELECT id, name, status, created_at, last_seen_at, records, address, rcon_password,
+      `SELECT id, name, status, created_at, last_seen_at, records, address, rcon_address, rcon_password,
               restart_requested_at, restart_requested_by, restart_acked_at
        FROM server WHERE id = $1`,
       [id]
@@ -1136,7 +1168,7 @@ class RaceDB {
   async rconTargets() {
     return (
       await this.all(
-        `SELECT id, name, address, rcon_password
+        `SELECT id, name, COALESCE(rcon_address, address) AS address, rcon_password
          FROM server
          WHERE status <> 'revoked' AND address IS NOT NULL AND rcon_password IS NOT NULL
          ORDER BY id`
@@ -3651,6 +3683,9 @@ class RaceDB {
   // exact match > prefix > substring > trigram-similar, then popularity.
   async search(q, { limit = 8 } = {}) {
     if (!q) return { maps: [], players: [] };
+    // Longest real map/player name is well under this; an unbounded q went
+    // straight into ILIKE '%q%' + similarity() over every map and player.
+    q = String(q).slice(0, 64);
     const esc = likeEscape(q);
     const maps = (
       await this.all(
@@ -3987,7 +4022,7 @@ class RaceDB {
 
   // `spec` is set for a course built in the map editor (/mapgen/editor): the
   // worker builds it as given instead of planning one from the description.
-  async mapgenSubmit({ identity, day, description, perIdentity, budget, spec = null, now = Math.floor(Date.now() / 1000) }) {
+  async mapgenSubmit({ identity, netIdentity = null, perNetwork = 0, day, description, perIdentity, budget, spec = null, now = Math.floor(Date.now() / 1000) }) {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
@@ -4009,6 +4044,21 @@ class RaceDB {
       if (!mine.rows.length) {
         await client.query("ROLLBACK");
         return { ok: false, reason: "identity" };
+      }
+      // Per-network ceiling (IP only, immune to User-Agent rotation). Same
+      // table, same transaction: a refusal below rolls the identity row back.
+      if (netIdentity && perNetwork > 0) {
+        const net = await client.query(
+          `INSERT INTO mapgen_quota (day, identity, used) VALUES ($1, $2, 1)
+           ON CONFLICT (day, identity) DO UPDATE SET used = mapgen_quota.used + 1
+           WHERE mapgen_quota.used < $3
+           RETURNING used`,
+          [day, netIdentity, perNetwork]
+        );
+        if (!net.rows.length) {
+          await client.query("ROLLBACK");
+          return { ok: false, reason: "identity" };
+        }
       }
       const site = await client.query(
         `INSERT INTO mapgen_budget (day, used) VALUES ($1, 1)

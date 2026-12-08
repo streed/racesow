@@ -82,3 +82,16 @@ test("utcDay ends at the next UTC midnight", () => {
   assert.equal(day, "2026-12-31");
   assert.equal(endMs, Date.UTC(2027, 0, 1));
 });
+
+// Per-network key: the UA must NOT change it (that is the whole point), the IP must.
+test("netId ignores the User-Agent but follows the network", async () => {
+  const { identify, memorySaltStore } = await import("../mapgen-identity.js");
+  const store = memorySaltStore();
+  const a = await identify(store, { ip: "203.0.113.7", userAgent: "Mozilla/5.0 Chrome/101.0" });
+  const b = await identify(store, { ip: "203.0.113.7", userAgent: "Mozilla/5.0 Chrome/140.0" });
+  const c = await identify(store, { ip: "203.0.113.8", userAgent: "Mozilla/5.0 Chrome/101.0" });
+  assert.notDeepEqual(a.id, b.id, "UA rotation still mints new per-identity ids");
+  assert.deepEqual(a.netId, b.netId, "but the network key is unchanged");
+  assert.notDeepEqual(a.netId, c.netId);
+  assert.notDeepEqual(a.netId, a.id);
+});
