@@ -1,0 +1,14 @@
+[Unit]
+Description=Racesow: refuse public rcon on the game port (WireGuard peer only)
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Install the repo checkout path your box uses; PORTS/ALLOW via an Environment= drop-in.
+ExecStart=/opt/racesow/scripts/rcon-firewall.sh
+ExecStop=/opt/racesow/scripts/rcon-firewall.sh --remove
+
+[Install]
+WantedBy=multi-user.target

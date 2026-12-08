@@ -7,12 +7,14 @@
 # restart is typically ~1-2 minutes, so the notice tells them ~2 minutes.
 #
 #   RCON_PASSWORD=... scripts/pre-deploy-notify.sh
-#   RCON_PASSWORD=... TARGETS="eu.frankfurt.racesow.org:44400 us.east.racesow.org:44400" \
+#   RCON_PASSWORD=... TARGETS="127.0.0.1:44400 10.66.0.2:44400" \
 #       scripts/pre-deploy-notify.sh
 #
 # RCON_PASSWORD must match the server's rcon_password (server/docker-compose.yml
 # RCON_PASSWORD env -> `set rcon_password` in entrypoint.sh). TARGETS is a
 # space-separated list of <host>:<game-udp-port> (default: the local server).
+# rcon is CLEARTEXT and replayable: for a remote box use its WireGuard address
+# (US: 10.66.0.2:44400), never the public name. See docs/rcon-over-wireguard.md.
 set -euo pipefail
 
 RCON_PASSWORD="${RCON_PASSWORD:-}"

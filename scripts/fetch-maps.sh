@@ -83,8 +83,8 @@ trap 'rm -rf "${STATE}"' EXIT
 say "fetching map list from ${MAPLIST_URL}"
 _ml_secure="${MAPLIST_URL/http:\/\//https:\/\/}"
 if ! { [ "${_ml_secure}" != "${MAPLIST_URL}" ] \
-         && curl -gfsSL --connect-timeout 15 --max-time 120 "${_ml_secure}" > "${STATE}/maplist.html"; } \
-   && ! curl -gfsSL --connect-timeout 15 --max-time 120 "${MAPLIST_URL}" > "${STATE}/maplist.html"; then
+         && curl -gfsSL --proto '=http,https' --proto-redir '=http,https' --max-filesize 1G --connect-timeout 15 --max-time 120 "${_ml_secure}" > "${STATE}/maplist.html"; } \
+   && ! curl -gfsSL --proto '=http,https' --proto-redir '=http,https' --max-filesize 1G --connect-timeout 15 --max-time 120 "${MAPLIST_URL}" > "${STATE}/maplist.html"; then
     die "could not fetch the map list"
 fi
 
@@ -202,10 +202,10 @@ fetch_one() {
     # works. Transport is not integrity on its own — the zip/ClamAV/SHA gates below
     # are the real content checks.
     secure="${enc/http:\/\//https:\/\/}"
-    if ! { [ "${secure}" != "${enc}" ] && curl -gfsSL --connect-timeout 15 \
+    if ! { [ "${secure}" != "${enc}" ] && curl -gfsSL --proto '=http,https' --proto-redir '=http,https' --max-filesize 1G --connect-timeout 15 \
               --speed-limit 8192 --speed-time 60 --max-time 7200 \
               --retry 3 --retry-delay 2 --retry-all-errors -o "${part}" "${secure}"; } \
-       && ! curl -gfsSL --connect-timeout 15 \
+       && ! curl -gfsSL --proto '=http,https' --proto-redir '=http,https' --max-filesize 1G --connect-timeout 15 \
               --speed-limit 8192 --speed-time 60 --max-time 7200 \
               --retry 3 --retry-delay 2 --retry-all-errors -o "${part}" "${enc}"; then
         rm -f "${part}"

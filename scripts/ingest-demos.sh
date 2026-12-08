@@ -62,6 +62,25 @@ for dir in "${UPLOAD_ROOT}"/*/incoming; do
     base="$(basename "${f}")"
     say "processing ${f} ($(stat -c %s "${f}" 2>/dev/null || echo '?') bytes)"
 
+    # 0) Take a private copy FIRST. The uploader owns ${dir}, so between `find -type f`
+    #    and the mv/rsync below (seconds, across clamscan and a docker run) it can
+    #    rename() a symlink over this name; this script runs as root and would then
+    #    scan, parse, stage and deliver whatever the link points at (e.g. an .env).
+    #    `dd iflag=nofollow` refuses a symlink at open time, and everything after
+    #    this point works on the root-owned copy, never on the uploader's path.
+    stage_dir="$(mktemp -d "${TMPDIR:-/var/tmp}/ingest-demo.XXXXXX")"
+    staged="${stage_dir}/${base}"
+    if ! dd if="${f}" of="${staged}" iflag=nofollow bs=1M status=none 2>>"${LOG}"; then
+      say "skipping ${base}: unreadable or not a regular file (symlink swap?)"
+      rm -rf "${stage_dir}"
+      continue
+    fi
+    orig="${f}"
+    f="${staged}"
+    # Whatever happens next, the uploader's original is consumed or retried by name
+    # and the private copy is always cleaned up.
+    cleanup_stage() { rm -rf "${stage_dir}"; }
+
     # 1) Antivirus. --move sends an infected file to the quarantine dir itself.
     if [ "${have_clam}" = 1 ]; then
       set +e
@@ -71,8 +90,8 @@ for dir in "${UPLOAD_ROOT}"/*/incoming; do
         --move="${QUARANTINE}" "${f}" >>"${LOG}" 2>&1
       crc=$?
       set -e
-      [ "${crc}" = 1 ] && { say "!! INFECTED ${base} -> ${QUARANTINE}"; continue; }
-      [ "${crc}" != 0 ] && { say "clamscan error rc=${crc} on ${base} — leaving for retry"; continue; }
+      [ "${crc}" = 1 ] && { say "!! INFECTED ${base} -> ${QUARANTINE}"; rm -f -- "${orig}"; cleanup_stage; continue; }
+      [ "${crc}" != 0 ] && { say "clamscan error rc=${crc} on ${base} — leaving for retry"; cleanup_stage; continue; }
     else
       say "note: clamscan not installed — AV skipped (apt install clamav)"
     fi
@@ -82,7 +101,7 @@ for dir in "${UPLOAD_ROOT}"/*/incoming; do
     set +e
     out="$(docker run --rm \
         -e INGEST_URL -e INGEST_TOKEN -e DEMO_INGEST_VERSION \
-        -v "${REPO_ROOT}/web":/web:ro -v "${dir}":/data:ro \
+        -v "${REPO_ROOT}/web":/web:ro -v "${stage_dir}":/data:ro \
         "${NODE_IMAGE}" node /web/demo-meta.mjs --ingest "/data/${base}" 2>>"${LOG}")"
     set -e
     status="$(printf '%s\n' "${out}" | sed -n 's/^STATUS=//p' | head -1)"
@@ -92,12 +111,20 @@ for dir in "${UPLOAD_ROOT}"/*/incoming; do
       ok)
         say "attributed ${base} -> ${relpath}"
         # 3) Stage under the canonical served name.
+        # The path comes from the demo's own (unsigned) metadata. The web re-validates it,
+        # but this runs as root, so refuse anything but <seg>/<seg>.<ext> locally too.
+        if ! printf '%s' "${relpath}" | grep -qE '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.(wdz20|wfdz22)$' \
+           || case "${relpath}" in *..*) true;; *) false;; esac; then
+          say "refusing unsafe relpath from parser: ${relpath}"
+          cleanup_stage; continue
+        fi
         map="${relpath%%/*}"; canon="${relpath##*/}"
         mkdir -p "${PROMOTED}/${map}"
         mv -f "${f}" "${PROMOTED}/${map}/${canon}"
+        rm -f -- "${orig}"
         # 4) Optional delivery to the served demos tree (where DEMO_BASE_URL serves).
         if [ -n "${DELIVER_DEST}" ]; then
-          if rsync -a --mkpath "${PROMOTED}/${map}/${canon}" "${DELIVER_DEST}/${map}/" >>"${LOG}" 2>&1; then
+          if rsync -rt --no-links --mkpath "${PROMOTED}/${map}/${canon}" "${DELIVER_DEST}/${map}/" >>"${LOG}" 2>&1; then
             say "delivered ${relpath} -> ${DELIVER_DEST}"
           else
             say "WARN delivery failed for ${relpath} (staged at ${PROMOTED}/${map}/${canon})"
@@ -109,6 +136,7 @@ for dir in "${UPLOAD_ROOT}"/*/incoming; do
       reject)
         reason="$(printf '%s\n' "${out}" | sed -n 's/^REASON=//p' | head -1)"
         mv -f "${f}" "${REJECTED}/${base}"
+        rm -f -- "${orig}"
         say "rejected ${base}: ${reason:-invalid race demo}"
         ;;
       *)
@@ -116,6 +144,7 @@ for dir in "${UPLOAD_ROOT}"/*/incoming; do
         say "ingest error for ${base} (status=${status:-none} http=${http:-}) — leaving for retry"
         ;;
     esac
+    cleanup_stage
   done < <(find "${dir}" -maxdepth 1 -type f \( -iname '*.wdz20' -o -iname '*.wd' \) \
              -not -newermt "-${MIN_AGE_SEC} seconds" -print0)
 done
