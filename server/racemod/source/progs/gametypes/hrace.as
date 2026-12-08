@@ -1128,8 +1128,16 @@ bool GT_MatchStateFinished( int incomingMatchState )
         G_CmdExecute("set g_inactivity_maxtime 90\n");
         G_CmdExecute("set g_disable_vote_remove 1\n");
 
+        // Names come from pack contents (or the engine's scan of them), so the
+        // charset gate runs at the sink: a name with ';' or '"' would otherwise
+        // run as a second console command.
         if ( randmap_passed != "" )
-            G_CmdExecute( "map " + randmap_passed );
+        {
+            if ( RACE_MapNameOk( randmap_passed ) )
+                G_CmdExecute( "map " + randmap_passed );
+            else
+                G_Print( "Refusing to change to map with unsafe name\n" );
+        }
     }
 
     if ( incomingMatchState == MATCH_STATE_POSTMATCH )

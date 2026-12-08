@@ -317,6 +317,23 @@ if [ -n "${MIRROR_PEERS}" ] && [ -z "${MIRROR_TAG}" ]; then
     MIRROR_PEERS=""
 fi
 
+# Every value below is written into env.cfg as `set <cvar> "<value>"` and exec'd by
+# the engine. A '"' or newline closes/ends the quoted token early, so whatever
+# follows runs as its own console command (a stray `quit` bootloops the server).
+# Refuse to start rather than emit a corrupt line. (';' is legal INSIDE quotes and
+# HOP_SERVERS uses it as its field separator, so it is not rejected here.)
+for _cv in SV_HOSTNAME RCON_PASSWORD INGEST_URL INGEST_TOKEN HOP_SERVERS MIRROR_TAG MIRROR_PORT MIRROR_PEERS MIRROR_SECRET; do
+    eval "_val=\${${_cv}:-}"
+    case "${_val}" in
+        *'"'* | *'
+'*)
+            echo ">> ERROR: ${_cv} contains a double quote or newline, which would break the"
+            echo ">>        generated env.cfg line. Refusing to start."
+            exit 1
+            ;;
+    esac
+done
+
 # Each MIRROR_* value is emitted as `set rs_mirror_X "..."` and exec'd by the
 # engine. A '"', ';' or newline in a value closes the quoted token early, so
 # the tail runs as its own console command (e.g. a stray `quit` bootloops the

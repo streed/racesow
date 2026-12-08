@@ -34,7 +34,13 @@
 pack_maps() {
     # A pack that is truncated, still being written, or simply not a zip makes
     # unzip exit non-zero. Skipping it is right; aborting the boot is not.
-    unzip -Z1 "$1" 2>/dev/null | sed -n 's#^maps/\([^/]*\)\.bsp$#\1#p' || true
+    #
+    # The name comes from INSIDE the pack, so it is attacker-shaped: `maps/x;quit.bsp`
+    # would otherwise flow into `map <name>`, `set g_maplist "..."` and the cfg. Keep only
+    # names in the same allowlist the web (web/mapname.js) and the gametype
+    # (RACE_MapNameOk) use; a pack with a bad name is simply not offered.
+    unzip -Z1 "$1" 2>/dev/null | sed -n 's#^maps/\([^/]*\)\.bsp$#\1#p' \
+        | grep -iE '^[a-z0-9][]a-z0-9_.!#^`~+=@(),[-]{0,63}$' | grep -v '\.\.' || true
 }
 
 # Print every installed map name, using and refreshing INSTALLED_CACHE.

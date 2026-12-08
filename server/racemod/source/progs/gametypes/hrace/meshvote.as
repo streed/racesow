@@ -507,6 +507,9 @@ void RACE_MeshVoteOnEvent( int type, const String &in tag, const String &in name
         String map = text.getToken( 0 );
         uint durSec = uint( text.getToken( 1 ).toInt() );
         if ( durSec == 0 ) durSec = MESHVOTE_DURATION / 1000;
+        // The duration comes off the wire: a forged open with a huge value would hold
+        // mvDeadline (and so block every other vote) far in the future.
+        if ( durSec > MESHVOTE_DURATION / 1000 ) durSec = MESHVOTE_DURATION / 1000;
 
         mvActive = true;
         mvIsMaster = false;
@@ -632,7 +635,11 @@ void RACE_MeshVoteThink()
     if ( mvSwitching && realTime >= mvSwitchAt )
     {
         mvSwitching = false;
-        G_CmdExecute( "map " + mvSwitchMap + "\n" );
+        // The map came from a vote (local or a mesh peer): gate the charset at the sink.
+        if ( RACE_MapNameOk( mvSwitchMap ) )
+            G_CmdExecute( "map " + mvSwitchMap + "\n" );
+        else
+            G_Print( "Mesh vote: refusing map with unsafe name\n" );
         return;
     }
 

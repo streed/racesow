@@ -59,6 +59,23 @@ MIRROR_TAG=${MIRROR_TAG:-}
 # In-game server hopping (hrace/serverhop.as): shared server list + this box's
 # game (auto-derived from the -ws / -wf MIRROR_TAG suffix, so no per-box config).
 HOP_SERVERS="${HOP_SERVERS:-eu-ws;Racesow EU Warsow;warsow;eu.frankfurt.racesow.org:44400|us-ws;Racesow US Warsow;warsow;us.east.racesow.org:44400|eu-wf;Racesow EU Warfork;warfork;eu.frankfurt.racesow.org:44410|us-wf;Racesow US Warfork;warfork;us.east.racesow.org:44410}"
+
+# Every value below is written into env.cfg as `set <cvar> "<value>"` and exec'd by
+# the engine. A '"' or newline closes/ends the quoted token early, so whatever
+# follows runs as its own console command (a stray `quit` bootloops the server).
+# Refuse to start rather than emit a corrupt line. (';' is legal INSIDE quotes and
+# HOP_SERVERS uses it as its field separator, so it is not rejected here.)
+for _cv in SV_HOSTNAME RCON_PASSWORD INGEST_URL INGEST_TOKEN HOP_SERVERS MIRROR_TAG MIRROR_PORT MIRROR_PEERS MIRROR_SECRET; do
+    eval "_val=\${${_cv}:-}"
+    case "${_val}" in
+        *'"'* | *'
+'*)
+            echo ">> ERROR: ${_cv} contains a double quote or newline, which would break the"
+            echo ">>        generated env.cfg line. Refusing to start."
+            exit 1
+            ;;
+    esac
+done
 HOP_GAME="${HOP_GAME:-}"
 if [ -z "${HOP_GAME}" ]; then
     case "${MIRROR_TAG}" in

@@ -640,6 +640,13 @@ long doPost( const ApiRequest &req, std::string *out = nullptr )
 	curl_easy_setopt( curl, CURLOPT_NOSIGNAL, 1L ); // threads + SIGALRM don't mix
 	curl_easy_setopt( curl, CURLOPT_FOLLOWLOCATION, 1L );
 	curl_easy_setopt( curl, CURLOPT_MAXREDIRS, 3L );
+	// Same restriction as the topscores fetch above: a redirect may only land on
+	// http(s), never file:// / ftp:// / gopher://, with the bearer token attached.
+#if defined( LIBCURL_VERSION_NUM ) && LIBCURL_VERSION_NUM >= 0x075500 /* 7.85.0 */
+	curl_easy_setopt( curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https" );
+#else
+	curl_easy_setopt( curl, CURLOPT_REDIR_PROTOCOLS, (long)( CURLPROTO_HTTP | CURLPROTO_HTTPS ) );
+#endif
 	if( out ) {
 		curl_easy_setopt( curl, CURLOPT_WRITEFUNCTION, collectBody );
 		curl_easy_setopt( curl, CURLOPT_WRITEDATA, out );

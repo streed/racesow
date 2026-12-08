@@ -552,11 +552,11 @@ def validate(spec, rules="strict"):
         return ["spec must be a JSON object"]
 
     name = spec.get("name")
-    if not isinstance(name, str) or not NAME_RE.match(name):
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
         errs.append(f"name {name!r} must match {NAME_RE.pattern} "
                     "(lowercase; the gen_ prefix marks generated maps in the pool)")
     title = spec.get("title")
-    if not isinstance(title, str) or not TITLE_RE.match(title) or "  " in title:
+    if not isinstance(title, str) or not TITLE_RE.fullmatch(title) or "  " in title:
         errs.append(f"title {title!r} must be 1-40 characters of letters, digits, single "
                     "spaces and \' & ! ? , : - (no other punctuation), naming the course\'s theme")
 

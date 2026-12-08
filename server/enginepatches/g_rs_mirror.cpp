@@ -1175,7 +1175,19 @@ void RS_MirrorLocalChat( const char *name, const char *text )
 {
 	if( !g_mirror || !text || !text[0] )
 		return;
-	RS_MirrorEvent( "C", name, text );
+	// Chat and the network activity feed (records / finishes / achievements)
+	// share the "C" channel, and a receiver renders any "C" body whose first
+	// token is the activity sentinel as a feed entry. A player could therefore
+	// TYPE "~RSACT~ rec 0 1 12345 map" and have every node print a fake world
+	// record. Defuse the sentinel on the way out: peers skip leading
+	// whitespace when tokenising, so look past it too, and break the '~'.
+	// (Activity is sent by the gametype via RS_MirrorEvent directly, never
+	// through here, so real feed entries are unaffected.)
+	std::string body( text );
+	size_t first = body.find_first_not_of( " \t" );
+	if( first != std::string::npos && body.compare( first, 7, "~RSACT~" ) == 0 )
+		body[first] = '-';
+	RS_MirrorEvent( "C", name, body.c_str() );
 }
 
 /*
