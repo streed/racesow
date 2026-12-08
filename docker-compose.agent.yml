@@ -73,6 +73,12 @@ services:
       MIRROR_SECRET: "${MIRROR_SECRET:-}"   # shared HMAC key: openssl rand -hex 24
       MIRROR_PORT: "${MIRROR_PORT:-44450}"
       MIRROR_TAG: "${MIRROR_TAG:-}"         # short id shown as [TAG] in chat
+      # Per-node Ed25519 mesh identity (docs/mesh-keys-rollout.md). SIGN_KEY is THIS node's
+      # private seed; it reaches the engine's environment only, never a cvar.
+      MIRROR_SIGN_KEY: "${MIRROR_SIGN_KEY:-}"
+      MIRROR_PEER_KEYS: "${MIRROR_PEER_KEYS:-}"
+      MIRROR_ACCEPT_LEGACY: "${MIRROR_ACCEPT_LEGACY:-0}"
+      MIRROR_SEND_LEGACY: "${MIRROR_SEND_LEGACY:-0}"
       # Name the TV/mirror client so the site can filter it out of the live view
       # — and so hrace/maprotate.as can tell it apart from a real player. The
       # camera is connected 24/7 by design; if RACE_IsTvClient can't match it,
