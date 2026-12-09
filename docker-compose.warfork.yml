@@ -88,7 +88,9 @@ services:
       MIRROR_TAG: "${WF_MIRROR_TAG:-}"         # US-WF / EU-WF
       # Per-node Ed25519 mesh identity (docs/mesh-keys-rollout.md). SIGN_KEY is THIS node's
       # private seed; it reaches the engine's environment only, never a cvar.
-      MIRROR_SIGN_KEY: "${MIRROR_SIGN_KEY:-}"
+      # WF_-prefixed like WF_MIRROR_TAG: on a box where Warsow and Warfork share one
+      # root .env they are TWO mesh nodes and must not share a signing key.
+      MIRROR_SIGN_KEY: "${WF_MIRROR_SIGN_KEY:-}"
       MIRROR_PEER_KEYS: "${MIRROR_PEER_KEYS:-}"
       MIRROR_ACCEPT_LEGACY: "${MIRROR_ACCEPT_LEGACY:-0}"
       MIRROR_SEND_LEGACY: "${MIRROR_SEND_LEGACY:-0}"

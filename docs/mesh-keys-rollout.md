@@ -15,7 +15,7 @@ engine through its process **environment**, never a cvar, so `rcon` cannot read 
 
 | Variable | Where | Meaning |
 |---|---|---|
-| `MIRROR_SIGN_KEY` | this node's `.env` only (0600) | 64 hex Ed25519 seed |
+| `MIRROR_SIGN_KEY` | this node's `.env` only (0600) | 64 hex Ed25519 seed. **Warfork nodes use `WF_MIRROR_SIGN_KEY`** (the compose maps it), because Warsow and Warfork on one box share a root `.env` but are separate mesh nodes |
 | `MIRROR_PEER_KEYS` | every node | `TAG=<64 hex pubkey>,TAG=<...>` for the OTHER nodes (public) |
 | `MIRROR_ACCEPT_LEGACY=1` | rollout only | also accept old shared-secret datagrams |
 | `MIRROR_SEND_LEGACY=1` | rollout only | also send an old-format copy (needs `MIRROR_SECRET`) |
