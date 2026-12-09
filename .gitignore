@@ -1,7 +1,8 @@
 # Node
 node_modules/
 npm-debug.log*
-package-lock.json
+# package-lock.json is deliberately TRACKED (web/): the image builds with `npm ci`, so the
+# lock IS the pin. Ignoring it left every box with its own stale copy.
 
 # Local state / scratch
 # Compiled map output from tools/mapgen (a .pk3 goes to the map store,
