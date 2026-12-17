@@ -193,13 +193,38 @@ cmd(){   # send one console command to the client
 raise_client(){ local w; w="$(curwid)"; [ -n "${w}" ] && xdotool windowraise "${w}" 2>/dev/null || true; }
 raise_card(){   [ -n "${FEHWID}" ] && xdotool windowraise "${FEHWID}" 2>/dev/null || true; }
 
+# Texture detail. Warsow's stock `stream` profile ships `r_picmip 15` (the MAXIMUM
+# texture downscale, chosen to keep a stream's bitrate low), which made every wall
+# and floor a smooth smear. Measured 2026-12-17 on the EU box: r_picmip 0 shows the
+# real texture grain at no extra client CPU (llvmpipe cost follows pixels, not
+# texel count). TV_PICMIP: 0 = full size .. 15 = smallest. The profile lives inside
+# the image, so derive our own copy at start instead of editing the image: the
+# picmip line is the ONLY difference, and `vid_restart` at the end of the profile
+# is what makes the renderer pick it up.
+make_profile(){
+  # validate HERE (a bad value must never reach the cfg): digits only, 0..15
+  TV_PICMIP="${TV_PICMIP:-0}"
+  case "${TV_PICMIP}" in ''|*[!0-9]*) TV_PICMIP=0;; esac
+  [ "${#TV_PICMIP}" -gt 2 ] && TV_PICMIP=15      # absurdly long digit string
+  [ "${TV_PICMIP}" -gt 15 ] && TV_PICMIP=15
+  local src="${WARSOW_DIR}/basewsw/profiles/stream.cfg" dst="${WARSOW_DIR}/basewsw/profiles/racesow-stream.cfg"
+  if [ -r "${src}" ] && sed "s/^seta r_picmip .*/seta r_picmip ${TV_PICMIP}/" "${src}" > "${dst}" 2>/dev/null \
+     && grep -q "^seta r_picmip ${TV_PICMIP}\$" "${dst}"; then
+    STREAM_PROFILE="profiles/racesow-stream.cfg"
+  else
+    log "WARN: could not derive a profile with r_picmip ${TV_PICMIP}; using the stock stream profile"
+    STREAM_PROFILE="profiles/stream.cfg"
+  fi
+}
+
 start_client(){
   cd "${WARSOW_DIR}"
+  make_profile
   ./warsow.x86_64 +set fs_basepath "${WARSOW_DIR}" +set fs_usehomedir 0 \
     +set vid_fullscreen 0 +set r_mode -1 +set vid_width "${W}" +set vid_height "${H}" \
     +set vid_customwidth "${W}" +set vid_customheight "${H}" \
     +set in_grabinput 0 +set s_module 0 +set cl_maxfps "${FPS}" \
-    +set name "${TV_NAME}" +set racemod_seenintro 1 +exec profiles/stream.cfg \
+    +set name "${TV_NAME}" +set racemod_seenintro 1 +exec "${STREAM_PROFILE}" \
     +set cg_showhelp 0 +set cg_clientHUD "" \
     +connect "${TV_CONNECT}" >/tmp/client.log 2>&1 &
   CLIENT_PID=$!
