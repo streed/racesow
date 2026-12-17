@@ -264,15 +264,25 @@ export const FLAG_REASONS = ["broken", "offensive", "wrong_name", "duplicate", "
 // build should still get its match-up recorded.
 export const DUEL_REASONS = ["map_change", "disconnect", "forfeit"];
 
-// Map-quarantine policy. Two failures of the same map, or one failure on each
-// of two DISTINCT servers, puts it on the blocked-maps feed. Thin evidence
-// expires after a week so a transient local fault (a half-written pk3) heals
-// itself; see recordMapLoadFailure.
+// Map-quarantine policy. Failures from two DISTINCT servers (and at least
+// MAP_QUARANTINE_FAILS in all) put a map on the network-wide blocked-maps feed;
+// a single node's crashguard already blocks it locally, so one box alone never
+// can. Thin evidence expires after a week so a transient local fault (a
+// half-written pk3) heals itself; see recordMapLoadFailure.
 export const MAP_QUARANTINE_FAILS = Math.max(1, Number(process.env.RS_QUARANTINE_FAILS) || 2);
 export const MAP_QUARANTINE_EXPIRE_SECS = Math.max(
   3600,
   Number(process.env.RS_QUARANTINE_EXPIRE_SECS) || 7 * 24 * 3600
 );
+
+// Most OPEN public flags one map can hold. The per-reporter dedupe is keyed on
+// a hash of the client IP, so a client rotating IPv6 addresses could otherwise
+// flood the moderation queue for a single map. The machine "loadfail" reason is
+// exempt: it is deduped per server and must never be dropped.
+const MAX_OPEN_FLAGS_PER_MAP = 50;
+
+// Sentinel thrown inside upsertPlayerDemo's transaction to roll it back.
+const NO_MATCHING_RUN = new Error("no matching run");
 
 // Longest nick stored alongside a tournament entry (matches the HTTP layer's
 // MAX_NAME_LEN — these are display/diagnostic copies of a name, never the
@@ -816,6 +826,9 @@ const isoWeekStart = (day) => {
 
 class RaceDB {
   constructor(pool, caps) {
+    // Small memo for ghostForServe (see there); keyed by map:player:sha1(stored gzip), so a
+    // re-upload of equal length never serves a stale rewritten payload.
+    this._ghostServeMemo = new Map();
     this.pool = pool;
     this.caps = caps;
     this.versions = {};
@@ -1697,8 +1710,36 @@ class RaceDB {
   // Record (or replace) this player's downloadable demo for a map — one row per
   // (player, map). Only overwrites with an equal-or-faster time, so a stale or
   // duplicate report can't bump a genuine PB's demo.
-  async upsertPlayerDemo({ version, map, name, login = "", time, demoPath, bytes = null, serverId = null }) {
+  //
+  // requireRun (client-uploaded demos): the map/player/time come from a file the
+  // player supplied and were never cross-checked, so a forged 50 ms demo could
+  // take over anyone's demo pointer. With it set, the (canonical player, map,
+  // time) must match a finish or PB row the SERVER recorded; otherwise nothing
+  // is written (the id-resolving transaction rolls back, leaving no stray
+  // version/map/player rows) and false is returned.
+  async upsertPlayerDemo({ version, map, name, login = "", time, demoPath, bytes = null, serverId = null, requireRun = false }) {
+    try {
+      return await this._upsertPlayerDemo({ version, map, name, login, time, demoPath, bytes, serverId, requireRun });
+    } catch (e) {
+      if (e === NO_MATCHING_RUN) return false;
+      throw e;
+    }
+  }
+
+  async _upsertPlayerDemo({ version, map, name, login, time, demoPath, bytes, serverId, requireRun }) {
     return this._withReplayIds({ version, map, name, login }, async (client, ids) => {
+      if (requireRun) {
+        const ok = (await client.query(
+          `SELECT 1 FROM finish f JOIN player p ON p.id = f.player_id
+            WHERE f.map_id = $1 AND f.time = $3 AND (p.id = $2 OR p.canonical_id = $2)
+           UNION ALL
+           SELECT 1 FROM race r JOIN player p ON p.id = r.player_id
+            WHERE r.map_id = $1 AND r.time = $3 AND (p.id = $2 OR p.canonical_id = $2)
+           LIMIT 1`,
+          [ids.mapId, ids.playerId, time]
+        )).rows[0];
+        if (!ok) throw NO_MATCHING_RUN;
+      }
       await client.query(
         `INSERT INTO player_demo (map_id, player_id, version_id, time, demo_path, bytes, server_id, captured_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -1782,10 +1823,18 @@ class RaceDB {
   // gzip to the browser viewer. playerId omitted => the map's fastest recorded
   // ghost (the WR replay). null if there is no such ghost / the file is missing.
   async ghostGzip(mapId, playerId = null) {
+    return (await this._ghostWithOwner(mapId, playerId))?.buf ?? null;
+  }
+
+  // ghostGzip plus WHICH canonical player's ghost was served, so a caller that
+  // shows the holder's name can apply that player's censor override (the payload
+  // carries only the raw name, never the id). null when nothing is servable.
+  async _ghostWithOwner(mapId, playerId = null) {
     if (playerId != null) {
       if (!(await this.one("SELECT 1 FROM player_ghost WHERE map_id = $1 AND player_id = $2", [mapId, playerId])))
         return null;
-      return this._readGhostBytes(mapId, num(playerId));
+      const buf = await this._readGhostBytes(mapId, num(playerId));
+      return buf ? { buf, playerId: num(playerId) } : null;
     }
     // WR replay: the fastest ghost we can ACTUALLY serve. A fastest-but-lost
     // legacy row (no local file AND no DB payload — captured before the payload
@@ -1801,9 +1850,44 @@ class RaceDB {
     )).rows;
     for (const r of rows) {
       const buf = await this._readGhostBytes(mapId, num(r.player_id));
-      if (buf) return buf;
+      if (buf) return { buf, playerId: num(r.player_id) };
     }
     return null;
+  }
+
+  // The ghost as the PUBLIC browser endpoint serves it: gzip JSON like
+  // ghostGzip, but the holder's name and the map name are censored (the stored
+  // payload keeps the raw name, so serving it unchanged leaked a censored or
+  // force-censored name past every other masked surface) and the login is
+  // dropped (the viewer never uses it). The re-encode costs gunzip + parse +
+  // stringify + gzip on a public endpoint, so a tiny memo keeps the repeat
+  // reads cheap (keyed by a sha1 of the stored gzip bytes, so a new upload
+  // never hits a stale entry); it is only reused while this._censor is the SAME object
+  // (loadCensorConfig reassigns it on every reload, so an admin censor edit
+  // invalidates every entry).
+  async ghostForServe(mapId, playerId = null) {
+    const got = await this._ghostWithOwner(mapId, playerId);
+    if (!got) return null;
+    const key = `${mapId}:${got.playerId}:${crypto.createHash("sha1").update(got.buf).digest("hex")}`;
+    const hit = this._ghostServeMemo.get(key);
+    if (hit && hit.censor === this._censor) return hit.gz;
+    let g;
+    try {
+      g = JSON.parse((await gunzipAsync(got.buf)).toString("utf8"));
+    } catch {
+      return null;
+    }
+    if (!g || typeof g !== "object") return null;
+    g.player = this._cn(String(g.player ?? ""), got.playerId);
+    if (g.map != null) g.map = this._cnMap(String(g.map), mapId);
+    delete g.login;
+    const gz = await gzipAsync(Buffer.from(JSON.stringify(g)));
+    this._ghostServeMemo.delete(key);
+    this._ghostServeMemo.set(key, { censor: this._censor, gz });
+    while (this._ghostServeMemo.size > 32) {
+      this._ghostServeMemo.delete(this._ghostServeMemo.keys().next().value);
+    }
+    return gz;
   }
 
   // Reconcile the ghost files on disk with the durable DB payloads: backfill a
@@ -1891,16 +1975,16 @@ class RaceDB {
     if (!isSafeMapName(name)) return null;
     const map = await this.one("SELECT id FROM map WHERE name = $1", [name]);
     if (!map) return null;
-    const buf = await this.ghostGzip(num(map.id));
-    if (!buf) return null;
+    const got = await this._ghostWithOwner(num(map.id));
+    if (!got) return null;
     let g;
     try {
-      g = JSON.parse((await gunzipAsync(buf)).toString("utf8"));
+      g = JSON.parse((await gunzipAsync(got.buf)).toString("utf8"));
     } catch {
       return null;
     }
     const frames = Array.isArray(g.frames) ? g.frames : [];
-    const cleanName = this._cn(String(g.player || ""))
+    const cleanName = this._cn(String(g.player || ""), got.playerId)
       .replace(/[\r\n\t]/g, "")
       .slice(0, 64);
     let body = `RSGHOST 1 ${g.hz | 0} ${g.time | 0} ${frames.length}\n`;
@@ -1914,6 +1998,7 @@ class RaceDB {
   }
 
   async maps({ q = "", sort = "records", order, limit, offset, weapon = "", origin = "" } = {}) {
+    q = typeof q === "string" ? q.slice(0, 64) : ""; // bound the ILIKE pattern, ignore non-strings
     const col = MAP_SORTS[sort] || MAP_SORTS.records;
     const direction = dir(order, sort === "name" ? "ASC" : "DESC");
     const lim = clampLimit(limit);
@@ -2001,6 +2086,7 @@ class RaceDB {
   // count + the fastest recorded time + when its newest demo landed. Blocked
   // maps are hidden (same as maps()); names are censored on the way out.
   async demoMaps({ q = "", limit, offset } = {}) {
+    q = typeof q === "string" ? q.slice(0, 64) : ""; // bound the ILIKE pattern, ignore non-strings
     const lim = clampLimit(limit);
     const off = toOffset(offset);
     const conds = ["NOT EXISTS (SELECT 1 FROM map_block b WHERE b.map_id = d.map_id)"];
@@ -2433,6 +2519,7 @@ class RaceDB {
   }
 
   async players({ q = "", sort = "points", order, limit, offset } = {}) {
+    q = typeof q === "string" ? q.slice(0, 64) : ""; // bound the ILIKE pattern, ignore non-strings
     const col = PLAYER_SORTS[sort] || PLAYER_SORTS.points;
     const direction = dir(order, sort === "name" || sort === "rank" ? "ASC" : "DESC");
     // Players with no recorded activity yet (last_active NULL) sort last in
@@ -2662,7 +2749,7 @@ class RaceDB {
     // canonical player id; any filter params are appended after it.
     const filters = ["b.player_id = $1"];
     const fargs = [canonId];
-    const qStr = typeof q === "string" ? q.trim() : "";
+    const qStr = typeof q === "string" ? q.slice(0, 64).trim() : "";
     if (qStr) {
       fargs.push(`%${likeEscape(qStr)}%`);
       filters.push(`m.name ILIKE $${fargs.length} ESCAPE '\\'`);
@@ -3685,7 +3772,8 @@ class RaceDB {
     if (!q) return { maps: [], players: [] };
     // Longest real map/player name is well under this; an unbounded q went
     // straight into ILIKE '%q%' + similarity() over every map and player.
-    q = String(q).slice(0, 64);
+    q = typeof q === "string" ? q.slice(0, 64) : "";
+    if (!q) return { maps: [], players: [] }; // a non-string q is ignored, not matched as "%%"
     const esc = likeEscape(q);
     const maps = (
       await this.all(
@@ -4281,6 +4369,9 @@ class RaceDB {
       ...this._mapgenJobRow(r),
       // Display only, like every map list: masked by the word list.
       mapName: this._cnMap(r.map_name, r.map_id),
+      // The requester's free text is public here, so the word list masks it
+      // like the title (the owner/admin job views keep the raw text).
+      description: r.description == null ? null : this._cn(String(r.description)),
       // The course's own title from the plan ("Kickflip"); the word list masks
       // it like the map name, since Claude wrote it from the requester's text.
       title: r.spec && typeof r.spec.title === "string" ? this._cnMap(r.spec.title.slice(0, 80), r.map_id) : null,
@@ -4334,13 +4425,17 @@ class RaceDB {
   // map+reason+reporter is a no-op. Returns whether a NEW row was created so the
   // API can answer "reported" vs "already reported" without leaking counts.
   async flagMap({ mapId, reason, note, reporterHash, reporterName, now = Math.floor(Date.now() / 1000) }) {
+    // A map already at the open-flag cap answers like a duplicate (never a
+    // count), so the API leaks nothing about the queue.
     // One atomic statement: the map_id foreign key IS the existence check, so a
     // 23503 (FK violation) means "no such map" — no separate SELECT (which would
     // be a TOCTOU race against a concurrent map delete, and an extra round-trip).
     try {
       const r = await this.pool.query(
         `INSERT INTO map_flag (map_id, reason, note, reporter_hash, reporter_name, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6)
+         SELECT $1::bigint, $2::text, $3::text, $4::text, $5::text, $6::bigint
+          WHERE $2::text = 'loadfail'
+             OR (SELECT count(*) FROM map_flag WHERE map_id = $1::bigint AND status = 'open') < ${MAX_OPEN_FLAGS_PER_MAP}
          ON CONFLICT (map_id, reason, reporter_hash) WHERE status = 'open' DO NOTHING
          RETURNING id`,
         [mapId, reason, note || null, reporterHash || null, reporterName || null, now]
@@ -4508,11 +4603,19 @@ class RaceDB {
   // A map that fails to LOAD is reported here by the game boxes' crash guard.
   // Policy lives in this one function so the endpoint stays dumb.
   //
-  // Activates when either the same map has failed RS_QUARANTINE_FAILS times
-  // (default 2 — one failure could be a transient host condition), OR two
-  // DISTINCT servers have seen it fail. The second rule escalates immediately
-  // and on purpose: two nodes cannot both be holding the same locally-corrupt
-  // pk3, so that is the map, not the box.
+  // Activates only on evidence from TWO DISTINCT servers (and at least
+  // RS_QUARANTINE_FAILS failures in all). One node's crashguard already
+  // quarantines a bad map LOCALLY, so the network-wide feed exists to protect
+  // the OTHER nodes and must not be switchable by a single box (a broken or
+  // compromised one): two nodes cannot both be holding the same locally-corrupt
+  // pk3, so that is the map, not the box. >= 3 failures across >= 2 servers is
+  // permanent; thinner evidence expires so a one-off heals.
+  //
+  // A moderator clear is sticky: after it only failures NEWER than the clear
+  // count, so re-activation needs fresh failures from two distinct servers and
+  // a repeat report from one that was already reported cannot undo it.
+  // cleared_by/cleared_at are reset only when a report (re)activates it, and a
+  // live quarantine is never deactivated by a new report.
   //
   // Returns { active, activatedNow, failCount, serverCount } so the caller can
   // decide whether to file a moderator flag and evict the blocklist cache.
@@ -4539,25 +4642,44 @@ class RaceDB {
          ON CONFLICT (server_id, map_name, detected_at) DO NOTHING`,
         [name, serverId, now, detector, note]
       );
-      // server_count is recomputed from the evidence rather than incremented,
-      // so one node reporting ten times never looks like ten nodes.
+      const prev = (
+        await client.query(
+          "SELECT active, expires_at, cleared_at FROM map_quarantine WHERE map_name = $1 FOR UPDATE",
+          [name]
+        )
+      ).rows[0];
+      // Counts are recomputed from the evidence rather than incremented, so one
+      // node reporting ten times never looks like ten nodes. After a moderator
+      // clear only evidence NEWER than the clear counts: the old rows are what
+      // the moderator already judged, and a repeat report from a server that
+      // was already in them must not undo the clear.
+      const sinceClear = prev && prev.cleared_at != null ? num(prev.cleared_at) : null;
       const counts = (
         await client.query(
           `SELECT COUNT(*)::int AS fails, COUNT(DISTINCT server_id)::int AS servers
-             FROM map_load_failure WHERE map_name = $1`,
-          [name]
+             FROM map_load_failure
+            WHERE map_name = $1 AND ($2::bigint IS NULL OR detected_at > $2::bigint)`,
+          [name, sinceClear]
         )
       ).rows[0];
       const failCount = counts.fails;
       const serverCount = counts.servers;
-      const active = failCount >= failsToQuarantine || serverCount >= 2;
-      // Thin evidence expires so a one-off self-heals; once it is unambiguous
-      // (>= 3 failures) it stays until a human clears it.
-      const expiresAt = !active ? null : failCount >= 3 ? null : now + expireSecs;
-
-      const prev = (
-        await client.query("SELECT active FROM map_quarantine WHERE map_name = $1", [name])
-      ).rows[0];
+      // Network-wide activation needs two DISTINCT servers (NULL server_id does
+      // not count as one), and failsToQuarantine can raise the bar further.
+      const ruleActive = serverCount >= 2 && failCount >= failsToQuarantine;
+      const prevLive = !!(prev && prev.active && (prev.expires_at == null || num(prev.expires_at) > now));
+      // A live quarantine is never switched off by a new report (only a
+      // moderator clear or expiry ends it); a new report can only activate.
+      const active = prevLive || ruleActive;
+      const activatedNow = active && !prevLive;
+      // Unambiguous evidence (>= 3 failures across >= 2 servers) is permanent
+      // until a human clears it; thinner evidence expires so a one-off heals.
+      // A live quarantine keeps its expiry unless this report makes it permanent.
+      const permanent = failCount >= 3 && serverCount >= 2;
+      const expiresAt = !active ? null
+        : permanent ? null
+        : prevLive ? (prev.expires_at == null ? null : num(prev.expires_at))
+        : now + expireSecs;
 
       await client.query(
         `INSERT INTO map_quarantine
@@ -4572,15 +4694,15 @@ class RaceDB {
            last_note      = EXCLUDED.last_note,
            active         = EXCLUDED.active,
            expires_at     = EXCLUDED.expires_at,
-           cleared_by     = NULL,
-           cleared_at     = NULL`,
-        [name, failCount, serverCount, now, serverId, note, active, expiresAt]
+           cleared_by     = CASE WHEN $9::boolean THEN NULL ELSE map_quarantine.cleared_by END,
+           cleared_at     = CASE WHEN $9::boolean THEN NULL ELSE map_quarantine.cleared_at END`,
+        [name, failCount, serverCount, now, serverId, note, active, expiresAt, activatedNow]
       );
       await client.query("COMMIT");
       return {
         ok: true,
         active,
-        activatedNow: active && !(prev && prev.active),
+        activatedNow,
         failCount,
         serverCount,
         expiresAt,
@@ -5432,7 +5554,10 @@ class RaceDB {
        LIMIT $1 OFFSET $2`,
       [lim, off]
     );
-    return { total, limit: lim, offset: off, rows: rows.map((r) => this._tournamentRow(r)) };
+    return {
+      total, limit: lim, offset: off,
+      rows: rows.map((r) => (includeDrafts ? this._tournamentRow(r) : this._publicTournamentRow(r))),
+    };
   }
 
   async tournamentById(id, { includeDrafts = true } = {}) {
@@ -5442,9 +5567,16 @@ class RaceDB {
 
   async tournamentBySlug(slug, { includeDrafts = false } = {}) {
     const gate = includeDrafts ? "" : " AND t.status <> 'draft'";
-    return this._tournamentRow(
-      await this.one(`SELECT t.* FROM tournament t WHERE t.slug = $1${gate}`, [String(slug || "").toLowerCase()])
-    );
+    const row = await this.one(`SELECT t.* FROM tournament t WHERE t.slug = $1${gate}`, [String(slug || "").toLowerCase()]);
+    return includeDrafts ? this._tournamentRow(row) : this._publicTournamentRow(row);
+  }
+
+  // The public shape drops the admin usernames (created_by / updated_by): the
+  // site shows who ran a tournament nowhere, and they are admin login names.
+  _publicTournamentRow(r) {
+    const t = this._tournamentRow(r);
+    if (t) { delete t.created_by; delete t.updated_by; }
+    return t;
   }
 
   // The tournament's map pool, in pool order. Names are censored for display

@@ -101,13 +101,23 @@ export function queryServer(host, port, timeoutMs = QUERY_TIMEOUT_MS) {
     };
     const timer = setTimeout(() => finish(new Error("timeout")), timeoutMs);
     sock.on("error", (e) => finish(e));
-    sock.on("message", (msg) => {
+    sock.on("message", (msg, rinfo) => {
+      // Belt and braces: the socket is connected (below), so the kernel already
+      // drops other peers; the port check guards against that ever changing.
+      if (rinfo && rinfo.port !== port) return;
       const parsed = parseStatusResponse(msg);
       if (parsed) finish(null, parsed);
       // else: stray datagram — keep waiting for the real reply until timeout.
     });
-    sock.send(GETSTATUS, port, host, (err) => {
-      if (err) finish(err);
+    // connect() the UDP socket so the kernel only delivers datagrams from the
+    // target (host:port). Unconnected, the first parseable datagram from ANY
+    // source was accepted, so anyone guessing the ephemeral port could forge a
+    // server's player list. Node resolves a DNS-name host once at connect.
+    sock.connect(port, host, (err) => {
+      if (err) return finish(err);
+      sock.send(GETSTATUS, (e) => {
+        if (e) finish(e);
+      });
     });
   });
 }

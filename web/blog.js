@@ -65,7 +65,10 @@ export const isValidSlug = (s) => typeof s === "string" && s.length > 0 && slugi
 // Only schemes that cannot execute script. Checked against the ESCAPED url, which
 // is safe: escaping never introduces a ":" and never rewrites a leading scheme,
 // so "javascript:..." is still recognisably itself here and gets rejected.
-const SAFE_URL = /^(?:https?:\/\/|mailto:|\/)/i;
+// A lone leading "/" is site-relative, but "//host" (protocol-relative) and
+// "/\host" (browsers treat "\" as "/") point off-site, so they are refused.
+// "\" is not touched by escaping, and "/" neither, so this sees them as typed.
+const SAFE_URL = /^(?:https?:\/\/|mailto:|\/(?![\/\\]))/i;
 
 // Inline spans, applied to already-escaped text. Code spans are lifted out
 // first so their contents are never treated as emphasis (`a *b* c` inside

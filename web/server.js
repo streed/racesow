@@ -34,7 +34,7 @@ import { createStreamRegistry } from "./streams.js";
 import { sendRcon, broadcastRcon, sanitizeCommand, sayCommand } from "./rcon.js";
 import { playerCardCached, liveCardCached, serverCardCached } from "./og-image.js";
 import { cache, invalidate } from "./cache.js";
-import { createSaltStore, identify, SaltUnavailableError } from "./mapgen-identity.js";
+import { createSaltStore, identify, normalizeIp, SaltUnavailableError } from "./mapgen-identity.js";
 // The generator's course rules, ported (and pinned by test/mapgen-course.test.js)
 // so the map editor and this server refuse what tools/mapgen would refuse.
 import { build as mapgenLayout, normalize as mapgenNormalize, summary as mapgenSummary, tier as mapgenTier } from "./public/assets/js/mapgen-course.js";
@@ -201,6 +201,23 @@ let onSignal = () => process.exit(0);
 process.on("SIGTERM", () => onSignal("SIGTERM"));
 process.on("SIGINT", () => onSignal("SIGINT"));
 
+// A rejected promise nobody awaited (e.g. an async route handler that isn't
+// wrapped) kills Node >= 15 outright, taking every in-flight request with it.
+// Log it and carry on. Sentry (instrument.mjs, default integrations) already
+// reports unhandled rejections through its OnUnhandledRejection integration, so
+// capture here only when a client exists and that integration is NOT active;
+// otherwise every rejection would be reported twice. Deliberately no
+// uncaughtException handler: a sync throw leaves the process in unknown state.
+process.on("unhandledRejection", (reason) => {
+  console.error("unhandledRejection:", reason);
+  try {
+    const c = Sentry.getClient();
+    if (c && !c.getIntegrationByName?.("OnUnhandledRejection")) Sentry.captureException(reason);
+  } catch {
+    /* never let the reporter itself throw from a process-level handler */
+  }
+});
+
 console.log(`Connecting to database ...`);
 const race = await openDatabase(DATABASE_URL);
 
@@ -245,7 +262,11 @@ app.use((_req, res, next) => {
 // distinct ids can stall the whole site. Keyed per client (IP) or per ingest
 // server; an unref'd sweeper bounds the map so distinct-key floods can't grow
 // it without limit.
-function rateLimiter({ windowMs, max, key = (req) => req.ip || "?" }) {
+// Every per-IP key below goes through normalizeIp: an IPv6 subscriber owns a
+// whole /64, so keying on the full address let one client rotate through
+// 2^64 addresses and never hit a limit (or re-flag a map as a "new" reporter).
+// normalizeIp keeps IPv4 as is and collapses IPv6 to its /64.
+function rateLimiter({ windowMs, max, key = (req) => normalizeIp(req.ip || "?") }) {
   const hits = new Map(); // key -> { count, resetAt }
   const sweep = setInterval(() => {
     const now = Date.now();
@@ -287,23 +308,23 @@ const apiLimiter = rateLimiter({ windowMs: 60_000, max: 600 });
 const ingestLimiter = rateLimiter({
   windowMs: 60_000,
   max: 600,
-  key: (req) => "ingest:" + (req.ingest ? req.ingest.serverId ?? req.ingest.serverName : req.ip),
+  key: (req) => "ingest:" + (req.ingest ? req.ingest.serverId ?? req.ingest.serverName : normalizeIp(req.ip)),
 });
 // Public map-flag submissions: per IP, well under the read budget so a script
 // can't spam the review queue (dedupe in the DB is the second line of defence).
-const flagLimiter = rateLimiter({ windowMs: 60_000, max: 8, key: (req) => "flag:" + (req.ip || "?") });
+const flagLimiter = rateLimiter({ windowMs: 60_000, max: 8, key: (req) => "flag:" + normalizeIp(req.ip || "?") });
 // Tournament sign-up gets its OWN bucket, not the flag one: minting a join code
 // and reporting a broken map are unrelated actions, and sharing a bucket meant
 // a player who flagged eight maps could not then enter a tournament. This is
 // only an anti-spam ceiling on row creation — what actually protects a code is
 // its 30^8 keyspace, not this.
-const joinLimiter = rateLimiter({ windowMs: 60_000, max: 10, key: (req) => "tjoin:" + (req.ip || "?") });
+const joinLimiter = rateLimiter({ windowMs: 60_000, max: 10, key: (req) => "tjoin:" + normalizeIp(req.ip || "?") });
 // Admin login POST: tight per-IP brute-force backstop (nginx also fronts this).
-const loginLimiter = rateLimiter({ windowMs: 60_000, max: 10, key: (req) => "login:" + (req.ip || "?") });
+const loginLimiter = rateLimiter({ windowMs: 60_000, max: 10, key: (req) => "login:" + normalizeIp(req.ip || "?") });
 // Public backup download: a multi-MB file, so cap per-IP pulls (nginx also
 // fronts it) — generous enough for a browser plus a resumed/parallel download
 // manager, tight enough that it can't be used as a bandwidth amplifier.
-const backupLimiter = rateLimiter({ windowMs: 60_000, max: 20, key: (req) => "backup:" + (req.ip || "?") });
+const backupLimiter = rateLimiter({ windowMs: 60_000, max: 20, key: (req) => "backup:" + normalizeIp(req.ip || "?") });
 // Map-pack downloads. Throughput is NOT what this bounds — a single request can
 // be 13 GB, so bandwidth is controlled by mappack.js's concurrent-stream cap and
 // nginx's per-IP connection cap. This only stops request churn, and so it is
@@ -311,8 +332,8 @@ const backupLimiter = rateLimiter({ windowMs: 60_000, max: 20, key: (req) => "ba
 // tool that reads the archive's central directory (any zip reader pointed at the
 // URL) issues dozens of small ranged reads before it fetches anything. A tight
 // budget here would 429 exactly those legitimate clients.
-const mapPackLimiter = rateLimiter({ windowMs: 60_000, max: 120, key: (req) => "mappack:" + (req.ip || "?") });
-const singleMapLimiter = rateLimiter({ windowMs: 60_000, max: 60, key: (req) => "mapfile:" + (req.ip || "?") });
+const mapPackLimiter = rateLimiter({ windowMs: 60_000, max: 120, key: (req) => "mappack:" + normalizeIp(req.ip || "?") });
+const singleMapLimiter = rateLimiter({ windowMs: 60_000, max: 60, key: (req) => "mapfile:" + normalizeIp(req.ip || "?") });
 
 app.use((req, _res, next) => {
   if (req.path.startsWith("/api/")) console.log(`${req.method} ${req.originalUrl}`);
@@ -351,11 +372,17 @@ const IANA_ZONES = new Set((() => {
 const MAP_DETAIL_MAX_LIMIT = 10000;
 const MAP_DETAIL_LIMIT_BUCKETS = [1, 50, 100, 1000];
 function mapDetailLimit(raw) {
-  const n = parseInt(raw, 10);
+  const n = parseInt(typeof raw === "string" ? raw : "", 10); // array/object => default, never stringified
   if (Number.isNaN(n) || n <= 0) return 50; // default page
   for (const b of MAP_DETAIL_LIMIT_BUCKETS) if (n <= b) return b;
   return MAP_DETAIL_MAX_LIMIT;
 }
+
+// A live snapshot's `mesh` is the game's rs_mesh_status peer list
+// ({tag, map, players}); the peers' maps are raw names, so censor them like the
+// server's own current map (keep null as null) before anything public emits it.
+const censorMesh = (mesh) =>
+  Array.isArray(mesh) ? mesh.map((p) => (p && typeof p === "object" ? { ...p, map: p.map ? race._cnMapByName(p.map) : p.map ?? null } : p)) : mesh;
 
 // Express 4 does not catch rejected async handlers; route through this so a
 // DB error becomes a 500 via the error middleware instead of a hung request.
@@ -383,7 +410,7 @@ api.get("/servers/:id", wrap(async (req, res) => {
   res.json({
     ...s,
     updatedAt: snap.updatedAt,
-    live: li ? { ...li, map: race._cnMap(li.map, mapId), mapId } : { online: false, players: [] },
+    live: li ? { ...li, map: race._cnMap(li.map, mapId), mapId, ...(li.mesh !== undefined ? { mesh: censorMesh(li.mesh) } : {}) } : { online: false, players: [] },
     stream: streams.for(id),
   });
 }));
@@ -452,7 +479,6 @@ api.get("/maps/blocked", cache(60), wrap(async (_req, res) => {
       name: race._cnMap(r.name, r.map_id), // display-only; real name unaffected in play
       reason: r.reason,
       blockedAt: Number(r.blocked_at),
-      blockedBy: r.blocked_by,
     })),
   });
 }));
@@ -513,7 +539,7 @@ api.get("/maps/:id/ghost", wrap(async (req, res) => {
   const player = req.query.player != null ? asInt(req.query.player) : null;
   if (req.query.player != null && player == null)
     return res.status(400).json({ error: "invalid player id" });
-  const buf = await race.ghostGzip(id, player);
+  const buf = await race.ghostForServe(id, player);
   if (!buf) return res.status(404).json({ error: "no ghost for this map/player" });
   res.set("Content-Type", "application/json; charset=utf-8");
   res.set("Content-Encoding", "gzip");
@@ -557,7 +583,7 @@ api.post(
     if (!FLAG_REASONS.includes(reason)) return res.status(400).json({ error: "invalid reason" });
     let note = typeof body.note === "string" ? body.note.trim().slice(0, FLAG_NOTE_MAX) : "";
     if (!note) note = null;
-    const reporterHash = sha256("mapflag:" + (req.ip || "?"));
+    const reporterHash = sha256("mapflag:" + normalizeIp(req.ip || "?"));
     const r = await race.flagMap({ mapId: id, reason, note, reporterHash });
     if (!r.ok) return res.status(404).json({ error: r.error || "map not found" });
     res.json({ ok: true, duplicate: !!r.duplicate });
@@ -835,7 +861,6 @@ api.get("/blog/:slug", cache(120, { edge: true }), wrap(async (req, res) => {
     html: renderBody(post.body),
     publishedAt: post.publishedAt,
     updatedAt: post.updatedAt,
-    author: post.author,
     prev,
     next,
   });
@@ -931,7 +956,7 @@ api.get("/tournaments", cache(30, { edge: true }), wrap(async (_req, res) => {
 // would otherwise mint three Redis + edge entries for one byte-identical body,
 // which is a free cache-busting lever on the most expensive read on the site.
 // (Same defence /api/maps/:id uses with MAP_DETAIL_LIMIT_BUCKETS.)
-const tournamentCacheKey = (req) => `/tournaments/${String(req.params.slug || "").toLowerCase().slice(0, 64)}`;
+const tournamentCacheKey = (req) => `/tournaments/${encodeURIComponent(String(req.params.slug || "").toLowerCase().slice(0, 64))}`;
 api.get("/tournaments/:slug", cache(15, { edge: true, key: tournamentCacheKey }), wrap(async (req, res) => {
   const slug = String(req.params.slug || "").toLowerCase();
   if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) return res.status(400).json({ error: "invalid tournament" });
@@ -996,7 +1021,7 @@ api.get("/live", wrap(async (_req, res) => {
       const mapId = s.map ? await race.mapIdByName(s.map) : null;
       // Censor the displayed current-map name (real name already used above for
       // the mapId link lookup).
-      return { ...s, map: race._cnMap(s.map, mapId), mapId, stream: streams.for(s.id) };
+      return { ...s, map: race._cnMap(s.map, mapId), mapId, ...(s.mesh !== undefined ? { mesh: censorMesh(s.mesh) } : {}), stream: streams.for(s.id) };
     })
   );
   res.json({
@@ -1063,7 +1088,7 @@ api.post(
     const b = req.body || {};
     streams.recordHeartbeat(id, {
       status: b.status,
-      players: Number(b.players),
+      players: numIn(b.players),
       map: b.map,
       pov: b.pov,
     });
@@ -1090,7 +1115,19 @@ api.post(
 // nodes rather than handing each poll a rebuild. What it does bound is the rare
 // change that moves this board WITHOUT an ingest: an admin deleting a record, a
 // censor-list edit, a player merge. 30s for those, not two minutes.
-const topscoresCacheKey = (map) => `/api/game/topscores?map=${String(map || "").toLowerCase()}`;
+// Query values spliced into a cache key: encoded so a `&`/`=` inside a value can't
+// forge another param's slot, and a non-string (?map[]=x / ?map[a]=b, which
+// Express parses into arrays/objects) yields null => cache() bypasses the
+// cache for that request instead of minting/colliding on a stringified key.
+const keyPart = (v, max = 0) => {
+  if (v == null) return "";
+  if (typeof v !== "string") return null;
+  return encodeURIComponent(max ? v.slice(0, max) : v);
+};
+const topscoresCacheKey = (map) => {
+  const m = keyPart(map);
+  return m === null ? null : `/api/game/topscores?map=${m.toLowerCase()}`;
+};
 api.get("/game/topscores", cache(30, { key: (req) => topscoresCacheKey(req.query.map) }), wrap(async (req, res) => {
   const body = await race.gameTopscoresText(req.query.map);
   if (body == null) return res.status(404).type("text/plain").send("// unknown map\n");
@@ -1104,7 +1141,10 @@ api.get("/game/topscores", cache(30, { key: (req) => topscoresCacheKey(req.query
 // MOUNT-RELATIVE key here — req.path is "/game/ranks", without the "/api" — so
 // an eviction written against the public URL would silently miss. Both game
 // payloads therefore name their key explicitly rather than inheriting it.)
-const ranksCacheKey = (map) => `/api/game/ranks?map=${String(map || "").toLowerCase()}`;
+const ranksCacheKey = (map) => {
+  const m = keyPart(map);
+  return m === null ? null : `/api/game/ranks?map=${m.toLowerCase()}`;
+};
 
 // True per-player global ranks for game servers (hrace/ranks.as polls this ~60s
 // via the RS_ApiFetchRanks native). Unlike topscores (top-50), this lists EVERY
@@ -1129,8 +1169,11 @@ api.get("/game/ranks", cache(60, { key: (req) => ranksCacheKey(req.query.map) })
 // stale seed is harmless. The name arrives already URL-decoded by Express; a 200
 // empty body = nothing known about that player (fail-open), a 404 = unknown map
 // or malformed name.
-const playerRecCacheKey = (map, name) =>
-  `/api/game/player-record?map=${String(map || "").toLowerCase()}&name=${String(name || "").slice(0, 64)}`;
+const playerRecCacheKey = (map, name) => {
+  const m = keyPart(map);
+  const n = keyPart(name, 64);
+  return m === null || n === null ? null : `/api/game/player-record?map=${m.toLowerCase()}&name=${n}`;
+};
 api.get("/game/player-record", cache(60, { key: (req) => playerRecCacheKey(req.query.map, req.query.name) }), wrap(async (req, res) => {
   const { map, name } = req.query;
   if (typeof map !== "string" || !isSafeMapName(map.toLowerCase()))
@@ -1169,9 +1212,12 @@ api.get("/game/saved-start", wrap(async (req, res) => {
 // — the game tracks what it has announced, the web marks nothing. Short cache:
 // a poll repeats its exact (name, after) until an award moves the mark, and a
 // 15s-stale answer only delays the popup, never the award itself.
-const awardsCacheKey = (req) =>
-  `/api/game/awards?name=${String(req.query.name || "").slice(0, 64)}` +
-  `&after=${String(req.query.after || 0).slice(0, 16)}&seed=${req.query.seed ? 1 : 0}`;
+const awardsCacheKey = (req) => {
+  const n = keyPart(req.query.name, 64);
+  const a = keyPart(req.query.after, 16);
+  if (n === null || a === null || (req.query.seed != null && typeof req.query.seed !== "string")) return null;
+  return `/api/game/awards?name=${n}&after=${a || 0}&seed=${req.query.seed ? 1 : 0}`;
+};
 api.get("/game/awards", cache(15, { key: awardsCacheKey }), wrap(async (req, res) => {
   const { name, after, seed } = req.query;
   if (typeof name !== "string" || name.length === 0 || name.length > 64 || /[\x00-\x1f\x7f]/.test(name))
@@ -1872,6 +1918,12 @@ async function authenticateIngest(req) {
 // buggy or hostile server inflating a counter.
 const MAX_ATTEMPTS_PER_ENTRY = 10000;
 
+// Number() on an untrusted JSON value: a deeply nested array ([[[...]]] a few
+// thousand levels, well inside express.json's 2mb) makes Number() stringify it
+// recursively and throw RangeError. Only primitives are coerced; anything else
+// is NaN, which every caller already treats as "invalid".
+const numIn = (v) => (typeof v === "number" || typeof v === "string" ? Number(v) : NaN);
+
 // Movement/behaviour metrics (wall jumps, dashes, prejump-rejected starts,
 // restarts) ride along on a finish or attempt flush. Each is a non-negative
 // count since the player's last flush; absent/invalid -> 0. The cap mirrors
@@ -1879,7 +1931,7 @@ const MAX_ATTEMPTS_PER_ENTRY = 10000;
 // still stays well under it; anything larger is a buggy/hostile server.
 const MAX_METRIC_PER_ENTRY = 1000000;
 function sanitizeMetric(v) {
-  const n = Number(v);
+  const n = numIn(v);
   return Number.isInteger(n) && n > 0 ? Math.min(n, MAX_METRIC_PER_ENTRY) : 0;
 }
 
@@ -1891,7 +1943,7 @@ function sanitizeMetric(v) {
 const MAX_STRAFE_QUALITY = 10000;
 function sanitizeStrafeQuality(v) {
   if (v == null) return null;
-  const n = Number(v);
+  const n = numIn(v);
   if (!Number.isInteger(n) || n < 0) return null;
   return Math.min(n, MAX_STRAFE_QUALITY);
 }
@@ -1902,7 +1954,7 @@ function sanitizeStrafeQuality(v) {
 const MAX_SPEED_UPS = 100000;
 function sanitizeSpeed(v) {
   if (v == null) return null;
-  const n = Number(v);
+  const n = numIn(v);
   if (!Number.isInteger(n) || n < 0) return null;
   return Math.min(n, MAX_SPEED_UPS);
 }
@@ -1914,19 +1966,19 @@ function sanitizeSpeed(v) {
 const MAX_DISTANCE_PER_ENTRY = 100_000_000;
 const MAX_DISTANCE_PER_REQUEST = 500_000_000;
 function sanitizeDistance(v) {
-  const n = Number(v);
+  const n = numIn(v);
   return Number.isInteger(n) && n > 0 ? Math.min(n, MAX_DISTANCE_PER_ENTRY) : 0;
 }
 
 function sanitizeRecord(r) {
   if (!r || typeof r.name !== "string" || r.name.length === 0) return null;
-  const time = Number(r.time);
+  const time = numIn(r.time);
   if (!Number.isInteger(time) || time < MIN_TIME_MS || time > MAX_TIME_MS) return null;
   const cpsIn = Array.isArray(r.checkpoints) ? r.checkpoints.slice(0, MAX_CHECKPOINTS) : [];
   // attempts = race starts since the player's last flush (includes the start
   // that produced this finish). Absent/invalid -> null: an old server that
   // predates attempt tracking (its finish still implies one attempt).
-  const attempts = Number(r.attempts);
+  const attempts = numIn(r.attempts);
   return {
     name: r.name.slice(0, MAX_NAME_LEN),
     login: typeof r.login === "string" ? r.login.slice(0, MAX_NAME_LEN) : "",
@@ -1938,7 +1990,7 @@ function sanitizeRecord(r) {
     // checkpoint.time INT4 column (a larger value would abort the whole ingest
     // tx with a numeric-overflow error).
     checkpoints: cpsIn.map((t) => {
-      const n = Number(t);
+      const n = numIn(t);
       return Number.isInteger(n) && n > 0 ? Math.min(n, MAX_TIME_MS) : 0;
     }),
     wall_jumps: sanitizeMetric(r.wall_jumps),
@@ -1985,8 +2037,8 @@ function validDemoPath(p) {
 const MAX_GHOST_FRAMES = 30000;
 const MAX_GHOST_HZ = 250;
 function sanitizeGhost(body) {
-  const time = Number(body.time);
-  const hz = Number(body.hz);
+  const time = numIn(body.time);
+  const hz = numIn(body.hz);
   if (typeof body.name !== "string" || !body.name) return null;
   if (!Number.isInteger(time) || time < MIN_TIME_MS || time > MAX_TIME_MS) return null;
   if (!Number.isInteger(hz) || hz <= 0 || hz > MAX_GHOST_HZ) return null;
@@ -1999,18 +2051,18 @@ function sanitizeGhost(body) {
     if (!Array.isArray(f) || (f.length !== 9 && f.length !== 10)) return null;
     const row = [];
     for (let k = 0; k < 9; k++) {
-      const n = Number(f[k]);
+      const n = numIn(f[k]);
       if (!Number.isFinite(n)) return null;
       row.push(Math.round(n * 1000) / 1000);
     }
     if (f.length === 10) {
-      const keys = Number(f[9]);
+      const keys = numIn(f[9]);
       row.push(Number.isFinite(keys) ? keys & 255 : 0);
     }
     frames.push(row);
   }
   const cps = (Array.isArray(body.cps) ? body.cps : [])
-    .map((n) => Number(n))
+    .map((n) => numIn(n))
     .filter((n) => Number.isInteger(n) && n >= 0 && n < frames.length)
     .slice(0, MAX_CHECKPOINTS);
   return {
@@ -2027,7 +2079,7 @@ function sanitizeGhost(body) {
 // to ride on — the player disconnected or the map ended mid-run.
 function sanitizeAttempt(a) {
   if (!a || typeof a.name !== "string" || a.name.length === 0) return null;
-  const countRaw = Number(a.count);
+  const countRaw = numIn(a.count);
   const count =
     Number.isInteger(countRaw) && countRaw > 0 ? Math.min(countRaw, MAX_ATTEMPTS_PER_ENTRY) : 0;
   const wall_jumps = sanitizeMetric(a.wall_jumps);
@@ -2074,7 +2126,9 @@ api.post(
   }),
   ingestLimiter, // per-server cap (after auth so req.ingest is set)
   express.json({ limit: "2mb" }),
-  async (req, res) => {
+  // wrap(): the body is untrusted and the sanitizers run before the try block
+  // below, so a throw there must become a 500, not an unhandled rejection.
+  wrap(async (req, res) => {
     const body = req.body || {};
     if (typeof body.version !== "string" || !body.version || typeof body.map !== "string" || !body.map) {
       return res.status(400).json({ error: "version and map are required" });
@@ -2085,21 +2139,30 @@ api.post(
     // player's PB demo is. (Wire key stays "wr_demo" for game-module compat.)
     if (body.source === "wr_demo" || body.wr_demo) {
       const d = body.wr_demo || {};
-      const time = Number(d.time);
+      const time = numIn(d.time);
       if (typeof d.name !== "string" || !d.name || !Number.isInteger(time) || time < MIN_TIME_MS || time > MAX_TIME_MS)
         return res.status(400).json({ error: "invalid wr_demo record" });
       if (!validDemoPath(d.demo)) return res.status(400).json({ error: "invalid demo path" });
       try {
-        await race.upsertPlayerDemo({
+        // Client demos arrive over SFTP (web/demo-meta.mjs posts them with
+        // version = DEMO_INGEST_VERSION || "client"; game nodes send "wsw 2.1"
+        // etc). The uploader controls the demo FILE but not the version string,
+        // which comes from the watcher's env, so "client" is a trustworthy tag
+        // for "unverified file": require that a finish/PB for this player+map+
+        // time already exists before attaching it as their demo.
+        const clientDemo = /^client\b/i.test(body.version);
+        const attached = await race.upsertPlayerDemo({
           version: body.version.slice(0, MAX_VERSION_LEN),
           map: body.map.slice(0, MAX_MAP_LEN).toLowerCase(),
           name: d.name.slice(0, MAX_NAME_LEN),
           login: typeof d.login === "string" ? d.login.slice(0, MAX_NAME_LEN) : "",
           time,
           demoPath: d.demo,
-          bytes: Number.isInteger(Number(d.bytes)) && Number(d.bytes) >= 0 ? Number(d.bytes) : null,
+          bytes: Number.isInteger(numIn(d.bytes)) && numIn(d.bytes) >= 0 ? numIn(d.bytes) : null,
           serverId: req.ingest.serverId,
+          requireRun: clientDemo,
         });
+        if (attached === false) return res.status(422).json({ error: "no matching run for this demo" });
         recordEvent(req.ingest.serverId, `wr_demo ${body.map} from ${req.ingest.serverName}: ${d.demo}`);
         return res.json({ ok: true });
       } catch (e) {
@@ -2194,7 +2257,7 @@ api.post(
       console.error("ingest failed:", e);
       res.status(500).json({ error: "ingest failed" });
     }
-  }
+  })
 );
 
 // WR ghost trajectory upload (Phase 2): a separate route from /ingest because
@@ -2366,8 +2429,8 @@ api.post(
   express.json({ limit: "8kb" }),
   wrap(async (req, res) => {
     const body = req.body || {};
-    const seed = Math.floor(Number(body.seed));
-    const time = Math.floor(Number(body.time));
+    const seed = Math.floor(numIn(body.seed));
+    const time = Math.floor(numIn(body.time));
     const player = typeof body.player === "string" ? body.player.slice(0, MAX_NAME_LEN) : "";
     if (!Number.isFinite(seed) || seed <= 0) return res.status(400).json({ error: "seed required" });
     if (!Number.isFinite(time) || time <= 0) return res.status(400).json({ error: "time required" });
@@ -2381,8 +2444,8 @@ api.post(
         player,
         login: typeof body.login === "string" ? body.login.slice(0, MAX_NAME_LEN) : "",
         timeMs: time,
-        pieces: Number(body.pieces) || 0,
-        routeUnits: Number(body.route) || 0,
+        pieces: numIn(body.pieces) || 0,
+        routeUnits: numIn(body.route) || 0,
         serverId: req.ingest.serverId,
       });
     } catch (e) {
@@ -2467,12 +2530,12 @@ api.post(
       if (!v || typeof v !== "object") return null;
       const name = typeof v.player === "string" ? v.player.slice(0, MAX_NAME_LEN) : "";
       if (!name.trim()) return null;
-      const time = Number.isFinite(Number(v.time)) && Number(v.time) > 0 ? Math.floor(Number(v.time)) : null;
+      const time = Number.isFinite(numIn(v.time)) && numIn(v.time) > 0 ? Math.floor(numIn(v.time)) : null;
       return {
         name,
         login: typeof v.login === "string" ? v.login.slice(0, MAX_NAME_LEN) : "",
         time,
-        finishes: Math.max(0, Math.floor(Number(v.finishes) || 0)),
+        finishes: Math.max(0, Math.floor(numIn(v.finishes) || 0)),
       };
     };
     const a = side(body.a);
@@ -2486,7 +2549,7 @@ api.post(
     const winner = body.winner === "a" || body.winner === "b" ? body.winner : "draw";
     const reason = DUEL_REASONS.includes(body.reason) ? body.reason : "map_change";
     const version = typeof body.version === "string" ? body.version.slice(0, 64) : "";
-    const duration = Math.max(0, Math.floor(Number(body.duration) || 0));
+    const duration = Math.max(0, Math.floor(numIn(body.duration) || 0));
 
     // Mirrors /game/flag: an untrusted or quarantined box may report duels on
     // maps the site already knows, but may not bring new map rows into being.
@@ -5245,9 +5308,9 @@ const INDEX_HTML = readFileSync(path.join(__dirname, "public", "index.html"), "u
   // same for the map editor.
   .replace(
     "/assets/js/app.js",
-    `/assets/js/app.js?v=${assetVersion("assets/js/app.js")}&rv=${assetVersion("assets/js/replay.js")}&ev=${EDITOR_V}`
+    () => `/assets/js/app.js?v=${assetVersion("assets/js/app.js")}&rv=${assetVersion("assets/js/replay.js")}&ev=${EDITOR_V}`
   )
-  .replace("/assets/css/style.css", `/assets/css/style.css?v=${assetVersion("assets/css/style.css")}`);
+  .replace("/assets/css/style.css", () => `/assets/css/style.css?v=${assetVersion("assets/css/style.css")}`);
 
 // Send the SPA shell HTML with no-cache so browsers ALWAYS revalidate it (and
 // thus always see the current asset ?v= URLs). The fingerprinted assets
@@ -5296,7 +5359,10 @@ function withOgTags(tags, canonical = null) {
       .join("\n  ");
   // The static shell carries default OG tags between the markers; swap them
   // for the page-specific set.
-  return INDEX_HTML.replace(/<!-- og -->[\s\S]*?<!-- \/og -->/, `<!-- og -->\n  ${block}\n  <!-- /og -->`);
+  // Function replacement: `block` carries player/map names, and a string
+  // replacement would expand `$'`, `$\``, `$&` inside them, splicing page text
+  // into the head.
+  return INDEX_HTML.replace(/<!-- og -->[\s\S]*?<!-- \/og -->/, () => `<!-- og -->\n  ${block}\n  <!-- /og -->`);
 }
 
 // The one place a descriptive URL is spelled: "/map/412-cpm22", or "/map/412"
@@ -5529,7 +5595,7 @@ async function serverForOg(id) {
   // is only needed to resolve the map id, which we do first for override support).
   if (li && li.map) {
     const mapId = await race.mapIdByName(li.map);
-    li = { ...li, map: race._cnMap(li.map, mapId), mapId };
+    li = { ...li, map: race._cnMap(li.map, mapId), mapId, ...(li.mesh !== undefined ? { mesh: censorMesh(li.mesh) } : {}) };
   }
   return { db: s, live: li };
 }

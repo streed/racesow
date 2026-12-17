@@ -246,6 +246,24 @@ test("ensureMapByName: creates unknown maps, is idempotent, and rejects junk nam
 // server on load is reported by that box's crash guard; once the evidence is
 // strong enough the name joins the blocked-maps feed every node already
 // consumes, so one node's crash protects the other three.
+test("flagMap: caps open public flags per map, exempting machine loadfail", async (t) => {
+  const race = await freshDb(t);
+  const mapId = await race.ensureMapByName("floodmap");
+  for (let i = 0; i < 50; i++) {
+    const r = await race.flagMap({ mapId, reason: "broken", reporterHash: `h${i}` });
+    assert.equal(r.created, true, `flag ${i} under the cap`);
+  }
+  const over = await race.flagMap({ mapId, reason: "broken", reporterHash: "h-extra" });
+  assert.deepEqual(over, { ok: true, created: false, duplicate: true });
+  const lf = await race.flagMap({ mapId, reason: "loadfail", reporterHash: "srv1" });
+  assert.equal(lf.created, true, "the machine loadfail reason is exempt from the cap");
+  // A different map has its own budget; an unknown map is still "not found".
+  const other = await race.ensureMapByName("quietmap");
+  assert.equal((await race.flagMap({ mapId: other, reason: "broken", reporterHash: "h0" })).created, true);
+  assert.deepEqual(await race.flagMap({ mapId: 999999999, reason: "broken", reporterHash: "x" }),
+    { ok: false, error: "map not found" });
+});
+
 test("map quarantine: activates on repeat failures, on two servers, and reaches blockedMapNames", async (t) => {
   const race = await freshDb(t);
   const now = 1780000000;
@@ -262,8 +280,14 @@ test("map quarantine: activates on repeat failures, on two servers, and reaches 
   assert.equal(a.failCount, 1);
   assert.deepEqual(await race.blockedMapNames(now), []);
 
-  // A second failure on the SAME server crosses the default threshold of 2.
-  const b = await race.recordMapLoadFailure({ mapName: "badmap1", serverId: eu, now: now + 5 });
+  // A repeat on the SAME server stays inactive: that box's crashguard already
+  // blocks the map locally, and one box must not switch the NETWORK feed.
+  const b0 = await race.recordMapLoadFailure({ mapName: "badmap1", serverId: eu, now: now + 5 });
+  assert.equal(b0.active, false, "same-server repeats must not quarantine network-wide");
+  assert.equal(b0.serverCount, 1);
+  assert.deepEqual(await race.blockedMapNames(now + 5), []);
+  // A second DISTINCT server activates it.
+  const b = await race.recordMapLoadFailure({ mapName: "badmap1", serverId: us, now: now + 5 });
   assert.equal(b.active, true);
   assert.equal(b.activatedNow, true, "the caller must be told it JUST activated");
   assert.deepEqual(await race.blockedMapNames(now + 5), ["badmap1"]);
@@ -272,6 +296,7 @@ test("map quarantine: activates on repeat failures, on two servers, and reaches 
   // would file a duplicate moderator flag on every relaunch of a crash loop).
   const c = await race.recordMapLoadFailure({ mapName: "badmap1", serverId: eu, now: now + 6 });
   assert.equal(c.activatedNow, false);
+  assert.equal(c.active, true, "a live quarantine is never switched off by a new report");
 
   // TWO DISTINCT servers escalate immediately, before the count threshold:
   // two boxes cannot both hold the same locally-corrupt pk3.
@@ -289,23 +314,48 @@ test("map quarantine: activates on repeat failures, on two servers, and reaches 
   // Thin evidence expires so a transient local fault self-heals; strong
   // evidence never does. NB badmap1 is at 3 failures by now (a, b, c), so it is
   // permanent — use a map that stops at exactly two.
-  assert.ok(b.expiresAt, "a 2-failure quarantine should carry an expiry");
-  assert.equal(f.expiresAt, null, "a >=3-failure quarantine should never expire");
+  assert.equal(b.expiresAt, null, "badmap1 is at 3 failures on 2 servers, so permanent");
+  assert.ok(e.expiresAt, "a 2-failure, 2-server quarantine should carry an expiry");
+  const e2 = await race.recordMapLoadFailure({ mapName: "badmap2", serverId: us, now }); // same second: dedupes to the same evidence row
+  assert.equal(e2.expiresAt, e.expiresAt, "a repeat must not extend a live expiry");
+  assert.ok(e.expiresAt, "two servers => expiring");
+  assert.equal(f.active, false, "one server, however loud, is never active");
+  // >=3 failures across >=2 servers is permanent.
+  await race.recordMapLoadFailure({ mapName: "hard1", serverId: eu, now });
+  await race.recordMapLoadFailure({ mapName: "hard1", serverId: us, now: now + 1 });
+  const h = await race.recordMapLoadFailure({ mapName: "hard1", serverId: eu, now: now + 2 });
+  assert.equal(h.active, true);
+  assert.equal(h.expiresAt, null, ">=3 failures across >=2 servers never expires");
   await race.recordMapLoadFailure({ mapName: "blip1", serverId: eu, now });
-  const g = await race.recordMapLoadFailure({ mapName: "blip1", serverId: eu, now: now + 1 });
+  const g = await race.recordMapLoadFailure({ mapName: "blip1", serverId: us, now: now + 1 });
   assert.equal(g.active, true);
   assert.ok(g.expiresAt, "2 failures => expiring quarantine");
   assert.ok((await race.blockedMapNames(now + 2)).includes("blip1"), "served while unexpired");
   assert.ok(!(await race.blockedMapNames(g.expiresAt + 1)).includes("blip1"),
     "an expired quarantine must stop being served");
-  assert.ok((await race.blockedMapNames(now + 2)).includes("badmap1"),
-    "a >=3-failure quarantine stays served indefinitely");
+  assert.ok((await race.blockedMapNames(g.expiresAt + 1)).includes("hard1"),
+    "a >=3-failure, >=2-server quarantine stays served indefinitely");
 
   // Moderator clears it -> gone from the feed, evidence retained.
-  assert.equal(await race.clearMapQuarantine("badmap3", "mod"), 1);
-  assert.ok(!(await race.blockedMapNames(now + 100)).includes("badmap3"));
-  const rows = await race.all("SELECT count(*)::int c FROM map_load_failure WHERE map_name = 'badmap3'");
-  assert.equal(rows[0].c, 6, "clearing keeps the evidence");
+  // badmap3 never activated (one server) so clear a map that did.
+  assert.equal(await race.clearMapQuarantine("hard1", "mod", now + 100), 1);
+  assert.ok(!(await race.blockedMapNames(now + 100)).includes("hard1"));
+  const rows = await race.all("SELECT count(*)::int c FROM map_load_failure WHERE map_name = 'hard1'");
+  assert.equal(rows[0].c, 3, "clearing keeps the evidence");
+  // The clear is sticky: a repeat from a server already in the old evidence
+  // neither re-activates nor wipes cleared_by.
+  const r1 = await race.recordMapLoadFailure({ mapName: "hard1", serverId: eu, now: now + 200 });
+  assert.equal(r1.active, false);
+  assert.equal(r1.serverCount, 1, "only evidence newer than the clear counts");
+  const sticky = await race.one("SELECT cleared_by, active FROM map_quarantine WHERE map_name = 'hard1'");
+  assert.equal(sticky.cleared_by, "mod");
+  assert.equal(sticky.active, false);
+  // Fresh failures from two distinct servers do re-activate, resetting the clear.
+  const r2 = await race.recordMapLoadFailure({ mapName: "hard1", serverId: us, now: now + 201 });
+  assert.equal(r2.active, true);
+  assert.equal(r2.activatedNow, true);
+  const re = await race.one("SELECT cleared_by FROM map_quarantine WHERE map_name = 'hard1'");
+  assert.equal(re.cleared_by, null);
 
   // Junk never creates state.
   const bad = await race.recordMapLoadFailure({ mapName: "../../etc/passwd", serverId: eu, now });

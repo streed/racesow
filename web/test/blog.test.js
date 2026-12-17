@@ -409,3 +409,12 @@ test("HTTP: list, post, feed and sitemap agree, and drafts appear in none", asyn
   assert.equal(missing.status, 200);
   assert.ok(!(await missing.text()).includes("og:type\" content=\"article\""));
 });
+
+test("protocol-relative and backslash links are not treated as site-relative", () => {
+  // "//host" and "/\host" both leave the site in a browser, yet used to pass the
+  // bare "/" prefix test and render with no target/rel as if internal.
+  assert.equal(renderBody("[x](//evil.example/p)"), "<p>x</p>");
+  assert.equal(renderBody("[x](/\\evil.example)"), "<p>x</p>");
+  assert.match(renderBody("[x](/maps)"), /<a href="\/maps"[^>]*>x<\/a>/);
+  assert.match(renderBody("[x](https://a.example)"), /<a href="https:\/\/a\.example"[^>]*>x<\/a>/);
+});

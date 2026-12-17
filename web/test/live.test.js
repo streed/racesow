@@ -210,3 +210,16 @@ test("revoked servers are not polled", async (t) => {
   const snap = await poller.poll();
   assert.equal(snap.servers.length, 0);
 });
+
+test("queryServer ignores a forged reply from a different source port", async (t) => {
+  const real = dgram.createSocket("udp4");
+  const attacker = dgram.createSocket("udp4");
+  t.after(() => { try { real.close(); } catch {} try { attacker.close(); } catch {} });
+  await new Promise((r) => real.bind(0, "127.0.0.1", r));
+  await new Promise((r) => attacker.bind(0, "127.0.0.1", r));
+  const forged = Buffer.concat([Buffer.from([255, 255, 255, 255]), Buffer.from(
+    'statusResponse\n\\sv_hostname\\FORGED\\mapname\\evil_map\n0 0 "x"\n')]);
+  // The real server stays silent; a different socket answers the poller's port.
+  real.on("message", (_m, rinfo) => attacker.send(forged, rinfo.port, rinfo.address));
+  await assert.rejects(() => queryServer("127.0.0.1", real.address().port, 500), /timeout/);
+});

@@ -48,11 +48,25 @@ function withTimeout(promise, ms) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(t));
 }
 
-// Deterministic key: path + sorted query params, so ?a=1&b=2 and ?b=2&a=1 hit
-// the same entry.
-function defaultKey(req) {
+// Deterministic key: path + sorted, percent-encoded query params, so ?a=1&b=2
+// and ?b=2&a=1 hit the same entry. Encoding matters: unencoded, the single param
+// ?order=desc%26sort%3Dname (value "desc&sort=name") built the SAME key as the
+// real ?sort=name&order=desc, so an attacker could seed Redis with a crafted 200
+// body that every honest visitor then got served (cache poisoning). Arrays and
+// objects (?a[]=1, ?a[x]=1) stringify ambiguously, so any non-string value means
+// "do not cache" (null). Plain alphanumeric keys/values encode to themselves.
+export function defaultKey(req) {
   const q = req.query || {};
-  const parts = Object.keys(q).sort().map((k) => `${k}=${q[k]}`);
+  const keys = Object.keys(q).sort();
+  const parts = [];
+  try {
+    for (const k of keys) {
+      if (typeof q[k] !== "string") return null;
+      parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(q[k])}`);
+    }
+  } catch {
+    return null; // URIError on a lone surrogate — just don't cache it
+  }
   return req.path + (parts.length ? "?" + parts.join("&") : "");
 }
 
@@ -70,6 +84,9 @@ function defaultKey(req) {
 // the path eligible (JSON isn't a default-cacheable type); it is harmless
 // otherwise. Only set on 200s so 404s (unknown :id) stay fresh. opts may also
 // be a keyFn for backward compatibility.
+//
+// A key fn (default or custom) may return null/undefined to bypass the cache for
+// that request (e.g. a query value it cannot key unambiguously).
 // In-process single-flight: while one request ("leader") is re-running the
 // handler for a missed key, concurrent requests for the same key wait for the
 // leader's body instead of re-executing the (possibly expensive) handler once
@@ -99,7 +116,7 @@ export function cache(ttlSeconds, opts = {}) {
     const rawKey = key(req);
     // Don't cache giant keys: a long random query string would store a unique
     // Redis entry per request. Serve it uncached (the handler still runs).
-    if (rawKey.length > 300) return next();
+    if (rawKey == null || rawKey.length > 300) return next();
     const cacheKey = "resp:" + rawKey;
 
     // Wrap res.send so the edge header is applied on ANY 200 this request emits
