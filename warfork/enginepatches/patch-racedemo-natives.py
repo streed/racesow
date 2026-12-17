@@ -40,6 +40,25 @@ NATIVES = """// %s
 // `1` is the silent flag - a player should not see console spam for a demo the
 // gametype opened on their behalf.
 
+// Console-command injection guard: the name comes from script and is spliced
+// into a quoted console command, so strip anything that could close the quote
+// or end/start a command.
+static const char *objectGameClient_DemoSafeName( const char *in )
+{
+	static char buf[128];
+	size_t n = 0;
+
+	for( ; in && *in && n < sizeof( buf ) - 1; in++ )
+	{
+		unsigned char c = (unsigned char)*in;
+		if( c < 0x20 || c == '"' || c == ';' || c == 0x7f )
+			continue;
+		buf[n++] = (char)c;
+	}
+	buf[n] = '\\0';
+	return buf;
+}
+
 static void objectGameClient_DemoStart( asstring_t *name, gclient_t *self )
 {
 	int playerNum;
@@ -54,7 +73,7 @@ static void objectGameClient_DemoStart( asstring_t *name, gclient_t *self )
 	if( objectGameClient_isBot( self ) )
 		return;
 
-	trap_Cmd_ExecuteText( EXEC_APPEND, va( "racerecord %%i \\"%%s\\" 1\\n", playerNum, name->buffer ) );
+	trap_Cmd_ExecuteText( EXEC_APPEND, va( "racerecord %%i \\"%%s\\" 1\\n", playerNum, objectGameClient_DemoSafeName( name->buffer ) ) );
 }
 
 static void objectGameClient_DemoStop( asstring_t *name, unsigned int time, gclient_t *self )
@@ -71,7 +90,7 @@ static void objectGameClient_DemoStop( asstring_t *name, unsigned int time, gcli
 	if( objectGameClient_isBot( self ) )
 		return;
 
-	trap_Cmd_ExecuteText( EXEC_APPEND, va( "racerecordstop %%i 1 \\"%%s\\" %%i\\n", playerNum, name->buffer, time ) );
+	trap_Cmd_ExecuteText( EXEC_APPEND, va( "racerecordstop %%i 1 \\"%%s\\" %%i\\n", playerNum, objectGameClient_DemoSafeName( name->buffer ), time ) );
 }
 
 static void objectGameClient_DemoCancel( gclient_t *self )

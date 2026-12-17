@@ -28,6 +28,25 @@
 // and we only ever drop/free our own slots).
 static bool rs_mirrorBotSlot[RS_MAX_BOT_SLOTS];
 
+/*
+ * rsBotSlotLive -- is a flagged slot still holding the fake client we put there?
+ * The engine can free a mirror bot behind our back (e.g. `callvote kick <bot>`),
+ * which leaves rs_mirrorBotSlot[n] set; the next HUMAN to connect into that slot
+ * would then be frozen, moved and ghosted by RS_MirrorBotUpdate and finally
+ * dropped by RS_MirrorBotRemove. So a flagged slot only counts while its edict
+ * is in use AND still a fake client; otherwise the stale flag is released here.
+ * playerNum must already be bounds-checked against RS_MAX_BOT_SLOTS and flagged.
+ */
+static bool rsBotSlotLive( int playerNum )
+{
+	const edict_t *ent = &game.edicts[playerNum + 1];
+	if( ent->r.inuse && ( ent->r.svflags & SVF_FAKECLIENT ) )
+		return true;
+	fprintf( stderr, "rs_mirror: bot slot %d no longer holds our fake client - releasing it\n", playerNum );
+	rs_mirrorBotSlot[playerNum] = false;
+	return false;
+}
+
 static void rsSetColor( char *userinfo, size_t size, int r, int g, int b )
 {
 	char buf[32];
@@ -113,6 +132,8 @@ void RS_MirrorBotUpdate( int playerNum, float ox, float oy, float oz,
 {
 	if( playerNum < 0 || playerNum >= gs.maxclients || playerNum >= RS_MAX_BOT_SLOTS || !rs_mirrorBotSlot[playerNum] )
 		return;
+	if( !rsBotSlotLive( playerNum ) )
+		return;
 	edict_t *ent = &game.edicts[playerNum + 1];
 	if( !ent->r.inuse || !ent->r.client )
 		return;
@@ -182,17 +203,25 @@ void RS_MirrorBotRemove( int playerNum )
 {
 	if( playerNum < 0 || playerNum >= gs.maxclients || playerNum >= RS_MAX_BOT_SLOTS || !rs_mirrorBotSlot[playerNum] )
 		return;
+	if( !rsBotSlotLive( playerNum ) )
+	{
+		// Kicked bot whose slot may now hold a human (or nothing): just forget the
+		// flag (done by rsBotSlotLive) and leave the entity alone.
+		rs_mirrorBotSlot[playerNum] = false;
+		return;
+	}
 	edict_t *ent = &game.edicts[playerNum + 1];
 	rs_mirrorBotSlot[playerNum] = false;
 	// Clear the WR-ghost marker so a real player who reuses this slot is never
 	// mistaken for the ghost and hidden from opted-out viewers.
 	ent->r.rs_isWrGhost = false;
-	if( ent->r.inuse )
-		trap_DropClient( ent, DROP_TYPE_GENERAL, NULL );
+	trap_DropClient( ent, DROP_TYPE_GENERAL, NULL );
 }
 
 // RS_MirrorBotIs — is this client slot one of our mirror bots?
 bool RS_MirrorBotIs( int playerNum )
 {
-	return playerNum >= 0 && playerNum < gs.maxclients && rs_mirrorBotSlot[playerNum];
+	if( playerNum < 0 || playerNum >= gs.maxclients || playerNum >= RS_MAX_BOT_SLOTS || !rs_mirrorBotSlot[playerNum] )
+		return false;
+	return rsBotSlotLive( playerNum );
 }

@@ -3,7 +3,7 @@
 
 Sends a large mix of malformed, boundary, and structured-but-hostile datagrams
 to 127.0.0.1:<port> from a 127.0.0.1 source (so the target's source-IP
-allowlist accepts them and they reach the full parser under ASan/UBSan).
+allowlist (RS_MIRROR_INSECURE_LAN=1) accepts them and they reach the full parser under ASan/UBSan).
 
 Categories, weighted toward the parser's sharp edges:
   - random bytes at boundary lengths (0,1,5,6,7,8,1400,1401,2048)
@@ -25,6 +25,24 @@ import sys
 import time
 
 PRINTABLE = bytes(range(0x20, 0x7f))
+
+# The receiver keeps a per-tag anti-replay window over (ts, seq): a seq already
+# seen, or far behind the newest one (unless ts is newer), is dropped silently.
+# Valid-shaped headers therefore take their seq from one global counter
+# (increasing for every tag) so they reach the body parsers; a minority keep a
+# hostile seq to still exercise the replay-reject and window-reset paths.
+_SEQ = [random.getrandbits(31)]
+
+
+def next_seq():
+    _SEQ[0] = (_SEQ[0] + 1) & 0xFFFFFFFF
+    return _SEQ[0]
+
+
+def hdr_seq():
+    if random.random() < 0.85:
+        return str(next_seq()).encode()
+    return _num()
 
 
 def now_ts():
@@ -136,7 +154,7 @@ def gen_structured(tag=None, mapn=None):
     if tag is None:
         tag = random.choice([("P%d" % random.randint(0, 20)).encode(), _token(30)])
     mapn = mapn if mapn is not None else random.choice([b"fuzzmap", _token(90)])
-    header = b" ".join([now_ts(), _num(), typ, tag, mapn])
+    header = b" ".join([now_ts(), hdr_seq(), typ, tag, mapn])
     body = gen_state_body() if typ == b"S" else gen_event_body()
     dg = b"RSM1 " + _mac_field() + b" " + header
     if random.random() < 0.85:
@@ -152,12 +170,12 @@ def gen_valid_event(i):
     # event body parser runs on accepted input (fields still lightly fuzzed).
     tag = ("E%d" % (i % 8)).encode()
     kind = random.choice([b"C", b"J", b"L"])
-    eseq = i  # monotonic-ish so the dedup window doesn't swallow everything
+    eseq = next_seq()  # monotonic so the dedup window doesn't swallow everything
     name = random.choice([b"racer", ("guy_%d" % (i % 50)).encode(), rnd_token(20)])
     text = random.choice([b"hi", b"gg", rnd_token(60), b"a" * random.randint(0, 300)])
     ts = int(time.time()) + random.randint(-30, 30)
     body = b"%s %d\t%s\t%s" % (kind, eseq, name, text)
-    return b"RSM1 - %d %d E %s fuzzmap\n%s" % (ts, i, tag, body)
+    return b"RSM1 - %d %d E %s fuzzmap\n%s" % (ts, next_seq(), tag, body)
 
 
 def gen_cap_stress(i):
@@ -168,7 +186,7 @@ def gen_cap_stress(i):
     name = ("player_%d" % (i % 200)).encode()
     body = b"P 1 0 0 0 0 0 0 0 0 0 " + name
     ts = int(time.time()) + random.randint(-30, 30)
-    return b"RSM1 - %d %d S %s %s\n%s" % (ts, i, tag, mapn, body)
+    return b"RSM1 - %d %d S %s %s\n%s" % (ts, next_seq(), tag, mapn, body)
 
 
 GENERATORS = [gen_random, gen_prefix_garbage, gen_structured, gen_structured,
@@ -183,6 +201,7 @@ def main():
     port = int(sys.argv[1])
     iterations = int(sys.argv[2]) if len(sys.argv) > 2 else 200000
     random.seed(int.from_bytes(os.urandom(4), "little"))
+    _SEQ[0] = random.getrandbits(31)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("127.0.0.1", 0))  # source is 127.0.0.1 => passes the allowlist
     sent = 0

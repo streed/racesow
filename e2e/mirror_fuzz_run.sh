@@ -7,7 +7,8 @@
 #
 #   sh e2e/mirror_fuzz_run.sh [iterations] [seconds]
 #
-# The target runs in no-secret (source-IP allowlist) mode with 127.0.0.1 as its
+# The target runs in the LAN-only insecure mode (no keys, no secret,
+# RS_MIRROR_INSECURE_LAN=1: source-IP allowlist) with 127.0.0.1 as its
 # only peer, so every datagram the fuzzer sends from 127.0.0.1 passes auth and
 # reaches the full header + body parser. The final line reports coverage:
 # rowTouches>0 proves the state-body parser ran on accepted input, events>0 the

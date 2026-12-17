@@ -502,6 +502,15 @@ void SV_RaceDemo_Start_f( void )
 */
 static void SV_RaceDemo_Stop( int client_id, bool cancel, bool silent, char *playername, unsigned int time )
 {
+	if( !svs.race_demos || !sv_maxclients || client_id < 0 || client_id >= sv_maxclients->integer )
+	{
+		Com_Printf( "Error: invalid client id %i for race demo\n", client_id );
+		return;
+	}
+
+	if( !playername )
+		playername = "";
+
 	if( !svs.race_demos[client_id].file )
 	{
 		if( !silent ) {
@@ -601,6 +610,11 @@ static void SV_RaceDemo_Stop( int client_id, bool cancel, bool silent, char *pla
 */
 void SV_RaceDemo_Stop_f( void )
 {
+	if( Cmd_Argc() < 2 )
+	{
+		Com_Printf( "Usage: racerecordstop <client id> [silent] [playername] [time]\n" );
+		return;
+	}
 	SV_RaceDemo_Stop( atoi( Cmd_Argv( 1 ) ), false, atoi( Cmd_Argv( 2 ) ) != 0, Cmd_Argv( 3 ), atoi( Cmd_Argv( 4 ) ) );
 }
 
@@ -611,6 +625,11 @@ void SV_RaceDemo_Stop_f( void )
 */
 void SV_RaceDemo_Cancel_f( void )
 {
+	if( Cmd_Argc() < 2 )
+	{
+		Com_Printf( "Usage: racerecordcancel <client id> [silent]\n" );
+		return;
+	}
 	SV_RaceDemo_Stop( atoi( Cmd_Argv( 1 ) ), true, atoi( Cmd_Argv( 2 ) ) != 0, "", 0 );
 }
 
@@ -637,6 +656,67 @@ static int SV_RaceDemo_Purge_Sort_Remainder( const racedemo_t *file1, const race
 }
 
 /*
+* SV_RaceDemo_ReadMatchName
+*
+* Reads the raw player name ("matchname" meta key) from a race demo.
+* Meta data layout: key\0value\0key\0value\0...
+* Returns false if the demo or the key cannot be read.
+*/
+static bool SV_RaceDemo_ReadMatchName( const char *path, char *out, size_t outsize )
+{
+	int f = 0;
+	int length;
+	char *meta;
+	size_t realsize, limit, pos;
+	bool found = false;
+
+	if( !outsize )
+		return false;
+	out[0] = '\0';
+
+	length = FS_FOpenFile( path, &f, FS_READ );
+	if( length <= 0 || !f )
+	{
+		if( f )
+			FS_FCloseFile( f );
+		return false;
+	}
+
+	meta = Mem_TempMalloc( SNAP_MAX_DEMO_META_DATA_SIZE );
+	realsize = SNAP_ReadDemoMetaData( f, meta, SNAP_MAX_DEMO_META_DATA_SIZE );
+	FS_FCloseFile( f );
+
+	limit = realsize;
+	if( limit > SNAP_MAX_DEMO_META_DATA_SIZE - 1 )
+		limit = SNAP_MAX_DEMO_META_DATA_SIZE - 1;
+	meta[limit] = '\0';
+
+	pos = 0;
+	while( pos < limit )
+	{
+		const char *key = meta + pos;
+		size_t keylen = strlen( key );
+		const char *value;
+
+		pos += keylen + 1;
+		if( pos >= limit )
+			break;
+		value = meta + pos;
+		pos += strlen( value ) + 1;
+
+		if( !strcmp( key, "matchname" ) )
+		{
+			Q_strncpyz( out, value, outsize );
+			found = true;
+			break;
+		}
+	}
+
+	Mem_TempFree( meta );
+	return found;
+}
+
+/*
 * SV_RaceDemo_Purge_f
 * 
 * Removes the race demo files
@@ -650,7 +730,7 @@ void SV_RaceDemo_Purge_f( void )
 	char path[256];
 	bool uniqueRemainder = false;
 	size_t extlen, length, bufSize;
-	unsigned int i, numdemos, numautodemos, maxdemos, sortNum, sortCount, keyLength;
+	unsigned int i, head, numdemos, numautodemos, maxdemos, sortNum, sortCount, keyLength;
 
 	racedemo_t *demolist;
 
@@ -689,6 +769,7 @@ void SV_RaceDemo_Purge_f( void )
 	for( i = 0; i < numdemos; i++, s += length + 1 )
 	{
 		length = strlen( s );
+		current = s;
 		for( chr = s; *chr; chr++ )
 		{
 			if( *chr == '_' )
@@ -724,6 +805,16 @@ void SV_RaceDemo_Purge_f( void )
 		}
 		// we reached the end, current points to last '_'
 
+		demolist[i].filename = s;
+
+		if( strlen( current ) < extlen )
+		{
+			// name shorter than the extension: no usable sort key or remainder
+			demolist[i].sortKey = 0;
+			demolist[i].remainder = Mem_TempMalloc( 1 );
+			continue;
+		}
+
 		keyLength = strlen(current) - extlen + 1;
 		time = Mem_TempMalloc( keyLength );
 		Q_strncpyz(time, current, keyLength);
@@ -733,8 +824,6 @@ void SV_RaceDemo_Purge_f( void )
 		keyLength = length - strlen(current) + 1;
 		demolist[i].remainder = Mem_TempMalloc( keyLength );
 		Q_strncpyz(demolist[i].remainder, s, keyLength);
-
-		demolist[i].filename = s;
 	}
 
 	if( uniqueRemainder )
@@ -742,27 +831,44 @@ void SV_RaceDemo_Purge_f( void )
 		// sort by remainder and sortKey
 		qsort( demolist, numdemos, sizeof( racedemo_t ), ( int ( * )( const void *, const void * ) )SV_RaceDemo_Purge_Sort_Remainder );
 	
-		// remove duplicated
+		// remove duplicated; head is the first (fastest) entry of the current remainder group
+		head = 0;
 		for( i = 1; i < numdemos; )
 		{
+			char headName[MAX_STRING_CHARS], dupName[MAX_STRING_CHARS];
+			char headPath[256];
+
 			if( Q_stricmp( demolist[i-1].remainder, demolist[i].remainder ) )
 			{
+				head = i;
+				i++;
+				continue;
+			}
+
+			Q_snprintfz( path, sizeof( path ), "%s/%s", folder, demolist[i].filename );
+			Q_snprintfz( headPath, sizeof( headPath ), "%s/%s", folder, demolist[head].filename );
+
+			// the file name folds look-alike names together: only delete when the raw names match
+			if( !SV_RaceDemo_ReadMatchName( headPath, headName, sizeof( headName ) )
+				|| !SV_RaceDemo_ReadMatchName( path, dupName, sizeof( dupName ) )
+				|| strcmp( headName, dupName ) )
+			{
+				Com_Printf( "Keeping %s: same file key, different player\n", path );
+				i++;
+				continue;
+			}
+
+			Com_Printf( "Removing old clientrecord demo: %s\n", path );
+			if( !FS_RemoveFile( path ) )
+			{
+				Com_Printf( "Error, couldn't remove file: %s\n", path );
 				i++;
 				continue;
 			}
 
 			Mem_TempFree( demolist[i].remainder );
-		
-			Q_snprintfz( path, sizeof( path ), "%s/%s", folder, demolist[i].filename );
-			Com_Printf( "Removing old clientrecord demo: %s\n", path );
-			if( !FS_RemoveFile( path ) )
-			{
-				Com_Printf( "Error, couldn't remove file: %s\n", path );
-				continue;
-			}
-
 			demolist[i].filename = NULL;
-			memmove( &demolist[i], &demolist[i+1], (numdemos - i) * sizeof( *demolist ) );
+			memmove( &demolist[i], &demolist[i+1], (numdemos - i - 1) * sizeof( *demolist ) );
 			numdemos--;
 		}
 	}
@@ -773,21 +879,20 @@ void SV_RaceDemo_Purge_f( void )
 		qsort( demolist, numdemos, sizeof( racedemo_t ), ( int ( * )( const void *, const void * ) )SV_RaceDemo_Purge_Sort );
 
 		// remove excess
-		for( i = 0; i < numdemos; i++ )
+		for( i = maxdemos; i < numdemos; i++ )
 		{
-			Mem_TempFree( demolist[i].remainder );
-
-			if( i >= maxdemos )
+			Q_snprintfz( path, sizeof( path ), "%s/%s", folder, demolist[i].filename );
+			Com_Printf( "Removing old clientrecord demo: %s\n", path );
+			if( !FS_RemoveFile( path ) )
 			{
-				Q_snprintfz( path, sizeof( path ), "%s/%s", folder, demolist[i].filename );
-				Com_Printf( "Removing old clientrecord demo: %s\n", path );
-				if( !FS_RemoveFile( path ) )
-				{
-					Com_Printf( "Error, couldn't remove file: %s\n", path );
-				}
+				Com_Printf( "Error, couldn't remove file: %s\n", path );
 			}
 		}
 	}
+
+	// every surviving remainder is freed exactly once, whatever maxdemos is
+	for( i = 0; i < numdemos; i++ )
+		Mem_TempFree( demolist[i].remainder );
 
 	Mem_TempFree( demolist );
 

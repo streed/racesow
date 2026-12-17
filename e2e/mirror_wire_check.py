@@ -96,7 +96,23 @@ def mac_hex(secret, canonical):
     return digest[:16].hex()
 
 
-def build(secret, tag, map_name, dgram_type, body, seq):
+# The receiver drops a (ts, seq) it has already accepted for a tag, or one far
+# behind the newest (per-tag anti-replay window). Seqs here are monotonic per
+# tag from a random start, so reruns never collide with an earlier run's
+# window; small WAN-sim reordering stays inside the 64-wide window.
+_SEQ = {}
+
+
+def next_seq(tag):
+    if tag not in _SEQ:
+        _SEQ[tag] = random.randint(1, 2**30)
+    _SEQ[tag] += 1
+    return _SEQ[tag]
+
+
+def build(secret, tag, map_name, dgram_type, body, seq=None):
+    if seq is None:
+        seq = next_seq(tag)
     canonical = "%d %d %s %s %s\n%s" % (int(time.time()), seq, dgram_type, tag, map_name, body)
     mac = mac_hex(secret, canonical) if secret else "-"
     return ("RSM1 %s %s" % (mac, canonical)).encode()
@@ -124,7 +140,7 @@ def cmd_listen(port, seconds):
 def cmd_send(target, secret, tag, map_name, player):
     host, port = target.rsplit(":", 1)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    seq = int(time.time()) & 0x7FFFFFFF
+    seq = next_seq(tag)
     eseq = seq
 
     events = "J %d\t%s\t\nC %d\t%s\thello from the wire check\n" % (eseq, player, eseq + 1, player)
@@ -151,7 +167,7 @@ def cmd_fakeplayer(targets, secret, tag, map_name, player, cx, cy, cz, seconds,
         addrs.append((host, int(port)))
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sender = DelayedSender(sock, delay_ms, jitter_ms, loss_pct)
-    seq = int(time.time()) & 0x7FFFFFFF
+    seq = next_seq(tag)
     eseq = seq
 
     def blast(dgram_type, body):

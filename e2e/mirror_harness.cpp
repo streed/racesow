@@ -21,7 +21,7 @@
 
 void RS_MirrorConfigure( const char *tag, const char *secret, int port, const char *peers, const char *map );
 void RS_MirrorBegin( void );
-void RS_MirrorPlayer( const char *name, const float *origin, const float *angles, const float *velocity, int flags );
+void RS_MirrorPlayer( const char *name, const float *origin, const float *angles, const float *velocity, int flags, int score );
 void RS_MirrorEnd( void );
 void RS_MirrorEvent( const char *kind, const char *name, const char *text );
 int RS_MirrorRefresh( void );
@@ -63,7 +63,7 @@ int main( int argc, char **argv )
 		float velocity[3] = { 500.0f, 0.0f, 0.0f };
 
 		RS_MirrorBegin();
-		RS_MirrorPlayer( player, origin, angles, velocity, 1 );
+		RS_MirrorPlayer( player, origin, angles, velocity, 1, 7 );
 		RS_MirrorEnd();
 
 		if( !chatted && tick >= 5 ) {

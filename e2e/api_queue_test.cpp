@@ -18,6 +18,7 @@
  */
 #include "../server/enginepatches/g_rs_api.cpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -151,6 +152,99 @@ int main()
 		makeRoomLocked( &s );
 		check( s.queue.size() == QUEUE_MAX - 1, "all joins: the oldest is dropped" );
 		check( readSpool().empty(), "a join is never written to the spool" );
+	}
+
+	// --- 9. a LOW post is evicted ahead of any report, and never spooled -----
+	{
+		ApiState s;
+		remove( spoolPath().c_str() );
+		fill( s, REQ_POST_REPORT, QUEUE_MAX - 1, "{\"r\":9}" );
+		s.queue.push_back( mk( REQ_POST_LOW, "http://127.0.0.1:1/api/savedstart", "{\"mode\":\"save\"}" ) );
+		makeRoomLocked( &s );
+		check( s.queue.size() == QUEUE_MAX - 1, "LOW: one entry evicted" );
+		check( countType( s, REQ_POST_LOW ) == 0, "LOW: the low-priority POST is the one evicted" );
+		check( countType( s, REQ_POST_REPORT ) == QUEUE_MAX - 1, "LOW: every report kept" );
+		check( readSpool().empty(), "LOW: nothing spooled" );
+	}
+
+	// --- 10. a savestart flood cannot push a finish out ----------------------
+	{
+		ApiState s;
+		remove( spoolPath().c_str() );
+		s.queue.push_back( mk( REQ_POST_REPORT, "http://127.0.0.1:1/api/ingest",
+			"{\"map\":\"victimmap\",\"records\":[{\"name\":\"Victim\",\"time\":12345}]}" ) );
+		fill( s, REQ_POST_LOW, QUEUE_MAX - 1, "{\"mode\":\"save\"}" );
+		for( int i = 0; i < 400; i++ ) {
+			makeRoomLocked( &s ); // exactly what rsQueuePost does under the lock
+			s.queue.push_back( mk( REQ_POST_LOW, "http://127.0.0.1:1/api/savedstart", "{\"mode\":\"save\"}" ) );
+		}
+		bool finishKept = !s.queue.empty() && s.queue.front().body.find( "victimmap" ) != std::string::npos;
+		check( finishKept, "flood: the finish is still at the front of the queue" );
+		check( s.queue.size() == QUEUE_MAX, "flood: queue stays at QUEUE_MAX" );
+		check( readSpool().empty(), "flood: spool is empty" );
+	}
+
+	// --- 11. loadSpool: 300 lines, one finish at line 250 --------------------
+	const std::string victim = "{\"map\":\"victimmap\",\"records\":[{\"name\":\"Victim\",\"time\":12345}]}";
+	{
+		std::string path = spoolPath();
+		std::string data;
+		for( int i = 1; i <= 300; i++ )
+			data += "http://h/api/ingest\t" + ( i == 250 ? victim : std::string( "{\"map\":\"junk\"}" ) ) + "\n";
+		assert( writeFileAtomic( path, data ) );
+		ApiState st;
+		std::vector<ApiRequest> got = loadSpool( &st );
+		bool hasVictim = false;
+		for( size_t i = 0; i < got.size(); i++ )
+			if( got[i].body == victim )
+				hasVictim = true;
+		check( got.size() == SPOOL_LOAD_MAX, "loadSpool: returns exactly SPOOL_LOAD_MAX (128)" );
+		check( hasVictim, "loadSpool: the finish at line 250 is among them" );
+		check( got.size() > 0 && got[0].type == REQ_POST_REPORT && got[0].url == "http://h/api/ingest",
+			"loadSpool: url/body split at the tab, type REPORT" );
+		std::string rest = readSpool();
+		check( std::count( rest.begin(), rest.end(), '\n' ) == 172, "loadSpool: 172 lines left on disk" );
+		check( rest.find( "victimmap" ) == std::string::npos, "loadSpool: the victim is not written back" );
+		check( access( ( path + ".tmp" ).c_str(), F_OK ) != 0, "loadSpool: no .tmp left behind" );
+
+		// --- 12. the remainder drains over the next boots, then the file goes
+		std::vector<ApiRequest> got2 = loadSpool( nullptr );
+		check( got2.size() == 128, "second loadSpool( nullptr ): 128 more" );
+		rest = readSpool();
+		check( std::count( rest.begin(), rest.end(), '\n' ) == 44, "second loadSpool: 44 left" );
+		std::vector<ApiRequest> got3 = loadSpool( &st );
+		check( got3.size() == 44, "third loadSpool: the last 44" );
+		check( access( path.c_str(), F_OK ) != 0, "third loadSpool: the spool file is gone" );
+		check( loadSpool( &st ).empty(), "loadSpool on a missing file: empty" );
+	}
+
+	// --- 13. malformed lines dropped; a partial trailing line preserved ------
+	{
+		std::string path = spoolPath();
+		std::string data = "no tab here\n"
+			"\t{\"x\":1}\n"
+			"http://h/x\t\n"
+			"http://h/ok\t{\"map\":\"a\"}\n"
+			"http://h/partial\t{\"map\":\"unfinis";
+		assert( writeFileAtomic( path, data ) );
+		ApiState st;
+		std::vector<ApiRequest> got = loadSpool( &st );
+		check( got.size() == 1 && got[0].url == "http://h/ok", "malformed: only the valid line is loaded" );
+		std::string rest = readSpool();
+		check( rest == "http://h/partial\t{\"map\":\"unfinis",
+			"partial last line preserved byte-for-byte; malformed lines not written back" );
+		// a spool holding ONLY a partial line is left untouched
+		got = loadSpool( &st );
+		check( got.empty() && readSpool() == "http://h/partial\t{\"map\":\"unfinis",
+			"a lone partial line: nothing loaded, file untouched" );
+		remove( path.c_str() );
+	}
+
+	// --- 14. a LOW post is never spooled (queue overflow or shutdown drain) --
+	{
+		remove( spoolPath().c_str() );
+		spoolReport( mk( REQ_POST_LOW, "http://127.0.0.1:1/api/savedstart", "{\"mode\":\"save\"}" ) );
+		check( readSpool().empty(), "spoolReport refuses REQ_POST_LOW" );
 	}
 
 	// --- 7. the map-name gate the player-facing natives lean on --------------

@@ -19,10 +19,11 @@
  * it rather than linking. MirrorState's constructor binds no socket and starts
  * no thread, so a stack instance is enough.
  *
- *   g++ -std=c++11 -o /tmp/ms e2e/mirror_sanitize_test.cpp -pthread -lcrypto && /tmp/ms
+ *   g++ -std=c++11 -fsanitize=address,undefined -g -o /tmp/ms e2e/mirror_sanitize_test.cpp -pthread -lcrypto && /tmp/ms
  */
 #include "../server/enginepatches/g_rs_mirror.cpp"
 
+#include <cctype>
 #include <cstdio>
 #include <string>
 
@@ -101,6 +102,40 @@ int main()
 		"a name is capped at NAME_MAX" );
 	check( sanitizeField( std::string( 900, 'x' ).c_str(), TEXT_MAX ).size() == TEXT_MAX,
 		"chat is capped at TEXT_MAX" );
+
+	// --- defuseActivitySentinel: no "~RSACT~" survives in chat -----------------
+	{
+		auto clean = []( const std::string &t ) {
+			std::string d = defuseActivitySentinel( t.c_str() ), l;
+			for( size_t i = 0; i < d.size(); i++ )
+				l += (char)tolower( (unsigned char)d[i] );
+			return l.find( "~rsact~" ) == std::string::npos;
+		};
+		const char *cases[] = {
+			"~RSACT~ rec 0 1 1234 fakemap",
+			"   ~RSACT~ rec 0 1 1234 fakemap",
+			"/**/~RSACT~ rec 0 1 1234 fakemap",
+			"\"~RSACT~\" rec 0 1 1234 fakemap",
+			"\x01~RSACT~ rec 0 1 1234 fakemap",
+			"\r~RSACT~ rec 0 1 1234 fakemap",
+			"~rsact~ rec 0 1 1234 fakemap",
+			"~RS\x01" "ACT~ rec 0 1 1234 fakemap", // control byte spliced out by sanitizing
+			"a ~RSACT~ b ~RSACT~",
+			"~RSACT~~RSACT~",
+		};
+		for( size_t i = 0; i < sizeof( cases ) / sizeof( cases[0] ); i++ ) {
+			char what[96];
+			snprintf( what, sizeof what, "sentinel defused in case %d", (int)i );
+			check( clean( cases[i] ), what );
+		}
+		check( defuseActivitySentinel( "a ~RSACT~ b ~RSACT~" ) == "a -RSACT~ b -RSACT~",
+			"every occurrence loses its first '~'" );
+		check( defuseActivitySentinel( "gg ~ nice ~ run" ) == "gg ~ nice ~ run",
+			"ordinary chat with tildes is unchanged" );
+		check( defuseActivitySentinel( "he said \"gg\"; \\o/" ) == "he said \"gg\"; \\o/",
+			"ordinary chat punctuation is unchanged" );
+		check( defuseActivitySentinel( nullptr ).empty(), "a null text gives an empty string" );
+	}
 
 	if( failures ) {
 		printf( "\n%d check(s) FAILED\n", failures );

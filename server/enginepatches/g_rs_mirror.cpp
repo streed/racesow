@@ -20,8 +20,11 @@
  *
  *   mac   32 hex chars: HMAC-SHA256(secret, everything from <ts> to the end
  *         of the datagram) truncated to 128 bits — or "-" when no secret is
- *         configured, in which case the receiver falls back to a source-IP
- *         allowlist built from the resolved peer list (LAN/testing only).
+ *         configured. A "-" mac is accepted ONLY with RS_MIRROR_INSECURE_LAN=1
+ *         and no keys and no secret, in which case the receiver uses a
+ *         source-IP allowlist built from the resolved peer list (LAN/testing
+ *         only; source addresses are spoofable). With none of those set the
+ *         receiver accepts nothing.
  *   type  S = player state (body: "P <flags> <x y z> <pitch yaw roll>
  *         <vx vy vz> <name>" per player; name last, it may contain spaces),
  *         E = events (body: "<C|J|L> <eventseq>\t<name>\t<text>").
@@ -44,10 +47,22 @@
  *   RS_MIRROR_PEER_KEYS         "tag=<64 hex pubkey>,tag=<64 hex pubkey>,..."
  *   RS_MIRROR_ACCEPT_LEGACY=1   also accept RSM1 (shared-secret) datagrams
  *   RS_MIRROR_SEND_LEGACY=1     also SEND an RSM1 copy (needs the shared secret)
+ *   RS_MIRROR_INSECURE_LAN=1    no keys/secret: accept "-" mac from resolved peer IPs
+ *   RS_MIRROR_PEER_IP_FILTER=1  drop datagrams not from a resolved peer's IP before
+ *                               any crypto (default off: NAT/hairpin/tunnels can
+ *                               make the source differ from the peer address)
  * The two LEGACY switches exist only for a rolling upgrade, so upgraded and
  * not-yet-upgraded nodes can still hear each other; once every node signs,
- * both go off and the shared secret is deleted. With keys configured and
- * ACCEPT_LEGACY unset, RSM1 and unauthenticated datagrams are dropped.
+ * both go off and the shared secret is deleted. With ANY key variable set,
+ * RSM1 is accepted only with ACCEPT_LEGACY=1 AND a non-empty shared secret AND
+ * a valid HMAC; unauthenticated datagrams are never accepted. Keys that are
+ * set but unusable (malformed sign key, no valid peer key) FAIL CLOSED: the
+ * node does not fall back to the IP allowlist.
+ *
+ * Replay: after authentication each datagram's (ts, seq) is checked against a
+ * per-tag sliding window (64 seqs); an exact repeat inside the clock-skew
+ * window is dropped silently. A sender restart (new random seq, newer ts)
+ * resets that tag's window.
  *
  * State ticks double as keepalive + map advertisement and are sent even with
  * zero players. Events are sent immediately and re-sent once with the next
@@ -469,6 +484,29 @@ uint32_t randomSeed()
 // Wrap-safe "a is newer than b" for uint32 sequence numbers.
 inline bool seqNewer( uint32_t a, uint32_t b ) { return (int32_t)( a - b ) > 0; }
 
+// Sanitize chat text for the "C" channel and break the activity-feed sentinel
+// wherever it appears. Sanitizing FIRST matters: dropping a control byte can
+// splice two halves of the sentinel together, so neutralise the final bytes.
+// Case-insensitive; the first '~' of each match becomes '-'.
+std::string defuseActivitySentinel( const char *text )
+{
+	std::string body = sanitizeField( text ? text : "", TEXT_MAX );
+	static const char sentinel[] = "~RSACT~";
+	const size_t sl = sizeof( sentinel ) - 1;
+	size_t i = 0;
+	while( i + sl <= body.size() ) {
+		size_t k = 0;
+		while( k < sl && tolower( (unsigned char)body[i + k] ) == tolower( (unsigned char)sentinel[k] ) )
+			k++;
+		if( k == sl ) {
+			body[i] = '-';
+			i += sl;
+		} else
+			i++;
+	}
+	return body;
+}
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -564,6 +602,16 @@ struct MirrorState {
 	EVP_PKEY *signKey = nullptr;                 // this node's private key
 	std::map<std::string, EVP_PKEY *> peerKeys;   // tag -> that node's PUBLIC key
 	bool acceptLegacy = false, sendLegacy = false;
+	bool keysConfigured = false, insecureLan = false, peerIpFilter = false;
+	// Anti-replay window per sender tag (worker thread only). Deliberately NOT in
+	// PeerRt: RS_MirrorRefresh erases PeerRt after PEER_TTL_MS of silence, which
+	// would reopen the replay window for anything captured earlier.
+	struct ReplayMark {
+		long long tsMax;
+		uint32_t hi;
+		uint64_t bits; // bit k set = (hi - k) was seen
+	};
+	std::map<std::string, ReplayMark> replay;
 	bool sigEnabled() const { return signKey && !peerKeys.empty(); }
 	int port;
 	std::vector<Peer> peers;
@@ -962,6 +1010,68 @@ void processEventLine( MirrorState *s, PeerRt &rt, const std::string &tag, const
 	s->inEvents.push_back( ev );
 }
 
+// True when the datagram's source address matches some resolved peer. The port
+// is ignored on purpose: NAT may rewrite it.
+bool fromResolvedPeer( const MirrorState *s, const sockaddr_in &from )
+{
+	for( size_t i = 0; i < s->peers.size(); i++ )
+		if( s->peers[i].resolved && s->peers[i].addr.sin_addr.s_addr == from.sin_addr.s_addr )
+			return true;
+	return false;
+}
+
+constexpr uint32_t REPLAY_WINDOW = 64;
+constexpr uint32_t SEQ_FWD_MAX = 1u << 16;
+constexpr size_t REPLAY_TAGS_MAX = 64;
+
+// Anti-replay on the (already authenticated) header. A captured datagram stays
+// valid for the whole TS_WINDOW_S clock window, so without this it can be
+// replayed verbatim (stale positions, duplicated chat). Per-tag sliding window
+// over seq, like IPsec/DTLS:
+//  - newer seq (0 < d < SEQ_FWD_MAX): slide the window forward, accept;
+//  - within the last REPLAY_WINDOW seqs: accept once (reordering is normal),
+//    drop if that bit was already seen;
+//  - far away: either the sender restarted (its seq is re-randomised at boot)
+//    which shows as a newer ts, so reset the window; or it is an old replay: drop.
+// Drops here are SILENT: during a rolling upgrade a sender emits the same
+// canonical datagram twice (RSM2 + RSM1 copies, same ts/seq), so a duplicate
+// is a normal event, not an attack worth logging.
+bool replayAccept( MirrorState *s, const std::string &tag, long long ts, uint32_t seq )
+{
+	std::map<std::string, MirrorState::ReplayMark>::iterator it = s->replay.find( tag );
+	if( it == s->replay.end() ) {
+		if( s->replay.size() < REPLAY_TAGS_MAX ) {
+			MirrorState::ReplayMark m;
+			m.tsMax = ts;
+			m.hi = seq;
+			m.bits = 1;
+			s->replay[tag] = m;
+		}
+		return true; // table full: accept without tracking
+	}
+	MirrorState::ReplayMark &m = it->second;
+	uint32_t d = seq - m.hi;
+	if( d != 0 && d < SEQ_FWD_MAX ) {
+		m.bits = d >= 64 ? 1 : ( ( m.bits << d ) | 1 );
+		m.hi = seq;
+	} else {
+		uint32_t back = m.hi - seq;
+		if( back < REPLAY_WINDOW ) {
+			uint64_t bit = (uint64_t)1 << back;
+			if( m.bits & bit )
+				return false;
+			m.bits |= bit;
+		} else if( ts > m.tsMax ) {
+			m.hi = seq;
+			m.bits = 1;
+		} else
+			return false;
+	}
+	if( ts > m.tsMax )
+		m.tsMax = ts;
+	return true;
+}
+
 void processDatagram( MirrorState *s, const char *buf, size_t n, const sockaddr_in &from )
 {
 	const bool isV2 = n >= 8 && strncmp( buf, "RSM2 ", 5 ) == 0;
@@ -1001,6 +1111,14 @@ void processDatagram( MirrorState *s, const char *buf, size_t n, const sockaddr_
 	}
 	std::string tag = sanitizeTag( tagBuf );
 
+	// Optional source-IP pre-filter, before any crypto. Default OFF: it can
+	// partition a mesh behind NAT / hairpin routing / tunnels, where the source
+	// address differs from the configured peer address.
+	if( s->peerIpFilter && !fromResolvedPeer( s, from ) ) {
+		noteDrop( s );
+		return;
+	}
+
 	if( isV2 ) {
 		// Signed form: only a node whose public key we hold, speaking as ITSELF.
 		std::map<std::string, EVP_PKEY *>::const_iterator pk = s->peerKeys.find( tag );
@@ -1009,24 +1127,30 @@ void processDatagram( MirrorState *s, const char *buf, size_t n, const sockaddr_
 			noteDrop( s );
 			return;
 		}
-	} else if( s->sigEnabled() && !s->acceptLegacy ) {
-		noteDrop( s ); // keys are configured: the shared-secret form no longer authenticates anyone
-		return;
+	} else if( s->keysConfigured ) {
+		// Keys are configured: RSM1 only during a rollout (ACCEPT_LEGACY=1) AND with
+		// a real shared secret AND a valid HMAC. Never the IP allowlist, and never
+		// when the keys are unusable (fail closed).
+		if( !s->acceptLegacy || s->secret.empty() || mac.size() != 32 ||
+			!macEqual( mac, macHex( s->secret, canonical, canonLen ) ) ) {
+			noteDrop( s );
+			return;
+		}
 	} else if( !s->secret.empty() ) {
 		if( mac.size() != 32 || !macEqual( mac, macHex( s->secret, canonical, canonLen ) ) ) {
 			noteDrop( s );
 			return;
 		}
-	} else {
-		// No secret: source-IP allowlist against the resolved peers (LAN/test).
-		bool known = false;
-		for( size_t i = 0; i < s->peers.size(); i++ )
-			if( s->peers[i].resolved && s->peers[i].addr.sin_addr.s_addr == from.sin_addr.s_addr )
-				known = true;
-		if( !known ) {
+	} else if( s->insecureLan ) {
+		// No secret, no keys, explicit opt-in: source-IP allowlist against the
+		// resolved peers (LAN/test only; the source address is spoofable).
+		if( !fromResolvedPeer( s, from ) ) {
 			noteDrop( s );
 			return;
 		}
+	} else {
+		noteDrop( s ); // no secret, no keys, no opt-in: accept nothing
+		return;
 	}
 
 	if( tag.empty() || tag == s->tag || ( type != 'S' && type != 'E' ) ) {
@@ -1046,6 +1170,9 @@ void processDatagram( MirrorState *s, const char *buf, size_t n, const sockaddr_
 				tag.c_str(), skew );
 		return;
 	}
+	// Replay check: after authentication and the skew window, before the lock.
+	if( !replayAccept( s, tag, ts, seq ) )
+		return;
 	std::string map = sanitizeToken( mapBuf, NAME_MAX );
 
 	std::lock_guard<std::mutex> lock( s->mutex );
@@ -1098,8 +1225,16 @@ void loadMeshKeys( MirrorState *s )
 	const char *pk = getenv( "RS_MIRROR_PEER_KEYS" );
 	const char *al = getenv( "RS_MIRROR_ACCEPT_LEGACY" );
 	const char *sl = getenv( "RS_MIRROR_SEND_LEGACY" );
+	const char *il = getenv( "RS_MIRROR_INSECURE_LAN" );
+	const char *pf = getenv( "RS_MIRROR_PEER_IP_FILTER" );
 	s->acceptLegacy = al && al[0] == '1';
 	s->sendLegacy = sl && sl[0] == '1';
+	s->insecureLan = il && il[0] == '1';
+	s->peerIpFilter = pf && pf[0] == '1';
+	// Any key variable set means "this mesh is meant to be authenticated": from
+	// here on nothing unauthenticated may be accepted, even if the keys turn out
+	// to be unusable (a typo must fail CLOSED, not fall back to the IP allowlist).
+	s->keysConfigured = ( sk && sk[0] ) || ( pk && pk[0] );
 
 	if( s->signKey ) {
 		EVP_PKEY_free( s->signKey );
@@ -1109,38 +1244,45 @@ void loadMeshKeys( MirrorState *s )
 		EVP_PKEY_free( it->second );
 	s->peerKeys.clear();
 
-	if( !sk || !sk[0] )
-		return; // legacy-only node
-	s->signKey = edPrivateFromHex( sk );
-	if( !s->signKey ) {
-		fprintf( stderr, "rs_mirror: RS_MIRROR_SIGN_KEY is not 64 hex chars - Ed25519 signing OFF\n" );
-		return;
+	bool signOk = false;
+	if( sk && sk[0] ) {
+		s->signKey = edPrivateFromHex( sk );
+		if( !s->signKey )
+			fprintf( stderr, "rs_mirror: RS_MIRROR_SIGN_KEY is not 64 hex chars - Ed25519 signing OFF\n" );
+		else
+			signOk = true;
 	}
-	// "tag=hex,tag=hex" (comma or space separated). Our own tag is skipped.
-	std::string list = pk ? pk : "";
-	size_t pos = 0;
-	while( pos < list.size() && s->peerKeys.size() < MAX_TAGS ) {
-		size_t end = list.find_first_of( ", \t\n", pos );
-		if( end == std::string::npos )
-			end = list.size();
-		std::string item = list.substr( pos, end - pos );
-		pos = end + 1;
-		size_t eq = item.find( '=' );
-		if( eq == std::string::npos )
-			continue;
-		std::string t = sanitizeTag( item.substr( 0, eq ).c_str() );
-		EVP_PKEY *k = edPublicFromHex( item.substr( eq + 1 ) );
-		if( t.empty() || t == s->tag || !k ) {
-			if( k ) EVP_PKEY_free( k );
-			if( t != s->tag )
-				fprintf( stderr, "rs_mirror: ignoring malformed RS_MIRROR_PEER_KEYS entry for '%s'\n", t.c_str() );
-			continue;
+	if( signOk ) {
+		// "tag=hex,tag=hex" (comma or space separated). Our own tag is skipped.
+		std::string list = pk ? pk : "";
+		size_t pos = 0;
+		while( pos < list.size() && s->peerKeys.size() < MAX_TAGS ) {
+			size_t end = list.find_first_of( ", \t\n", pos );
+			if( end == std::string::npos )
+				end = list.size();
+			std::string item = list.substr( pos, end - pos );
+			pos = end + 1;
+			size_t eq = item.find( '=' );
+			if( eq == std::string::npos )
+				continue;
+			std::string t = sanitizeTag( item.substr( 0, eq ).c_str() );
+			EVP_PKEY *k = edPublicFromHex( item.substr( eq + 1 ) );
+			if( t.empty() || t == s->tag || !k ) {
+				if( k ) EVP_PKEY_free( k );
+				if( t != s->tag )
+					fprintf( stderr, "rs_mirror: ignoring malformed RS_MIRROR_PEER_KEYS entry for '%s'\n", t.c_str() );
+				continue;
+			}
+			s->peerKeys[t] = k;
 		}
-		s->peerKeys[t] = k;
+		fprintf( stderr, "rs_mirror: Ed25519 signing %s (%d peer key(s)); legacy accept=%d send=%d%s\n",
+			s->sigEnabled() ? "ON" : "OFF (no peer keys)", (int)s->peerKeys.size(), (int)s->acceptLegacy,
+			(int)s->sendLegacy, s->sigEnabled() && s->acceptLegacy ? " - ROLLOUT MODE: shared-secret forgery still possible" : "" );
 	}
-	fprintf( stderr, "rs_mirror: Ed25519 signing %s (%d peer key(s)); legacy accept=%d send=%d%s\n",
-		s->sigEnabled() ? "ON" : "OFF (no peer keys)", (int)s->peerKeys.size(), (int)s->acceptLegacy,
-		(int)s->sendLegacy, s->sigEnabled() && s->acceptLegacy ? " - ROLLOUT MODE: shared-secret forgery still possible" : "" );
+	if( s->keysConfigured && !s->sigEnabled() )
+		fprintf( stderr, "rs_mirror: ERROR: mesh keys are configured but unusable (sign key %s, %d peer key(s) parsed) - "
+			"FAILING CLOSED: only valid Ed25519 / shared-secret datagrams can be accepted, unauthenticated ones never\n",
+			signOk ? "ok" : "missing or malformed", (int)s->peerKeys.size() );
 }
 
 
@@ -1170,6 +1312,37 @@ void workerMain( MirrorState *s )
 			s->tag = nTag;
 			s->secret = nSecret;
 			loadMeshKeys( s );
+			{
+				int npeers = 0;
+				bool inTok = false;
+				for( const char *p = nPeers.c_str(); *p; p++ ) {
+					bool sep = *p == ' ' || *p == ',';
+					if( !sep && !inTok )
+						npeers++;
+					inTok = !sep;
+				}
+				// Describe the ACTUAL auth state (what loadMeshKeys really
+				// produced), not merely which env vars happen to be set.
+				std::string auth;
+				if( s->sigEnabled() ) {
+					auth = "Ed25519 per-node keys";
+					if( s->acceptLegacy )
+						auth += s->secret.empty() ? " (legacy accept on but no shared secret: RSM1 dropped)"
+							: " + legacy shared secret - ROLLOUT MODE";
+				} else if( s->keysConfigured ) {
+					auth = "NONE usable - keys configured but unusable, failing closed";
+					if( s->acceptLegacy && !s->secret.empty() )
+						auth += " (legacy shared secret still accepted)";
+				} else if( !s->secret.empty() )
+					auth = "shared secret (legacy)";
+				else if( s->insecureLan )
+					auth = "source-IP allowlist (RS_MIRROR_INSECURE_LAN=1, LAN/testing only)";
+				else
+					auth = "NONE - no keys, no secret, RS_MIRROR_INSECURE_LAN unset: accepting nothing";
+				fprintf( stderr, "rs_mirror: configured tag=%s port=%d peers=%d (auth: %s)%s\n",
+					nTag.c_str(), nPort, npeers, auth.c_str(),
+					s->peerIpFilter ? " peer-ip-filter=on" : "" );
+			}
 			s->map = nMap;
 			bool rebind = nPort != s->port || s->fd < 0;
 			bool reresolve = nPeers != s->peersRaw;
@@ -1271,7 +1444,6 @@ void RS_MirrorConfigure( const char *tag, const char *secret, int port, const ch
 		return;
 
 	MirrorState *s = ensureStarted();
-	int npeers = 0;
 	{
 		std::lock_guard<std::mutex> lock( s->mutex );
 		s->cfgTag = cleanTag;
@@ -1280,19 +1452,10 @@ void RS_MirrorConfigure( const char *tag, const char *secret, int port, const ch
 		s->cfgMap = sanitizeToken( map, NAME_MAX );
 		s->cfgPort = port;
 		s->cfgDirty = true;
-		bool inTok = false;
-		for( const char *p = s->cfgPeers.c_str(); *p; p++ ) {
-			bool sep = *p == ' ' || *p == ',';
-			if( !sep && !inTok )
-				npeers++;
-			inTok = !sep;
-		}
 	}
 	s->cv.notify_all();
-	const char *skEnv = getenv( "RS_MIRROR_SIGN_KEY" );
-	fprintf( stderr, "rs_mirror: configured tag=%s port=%d peers=%d (auth: %s)\n",
-		cleanTag.c_str(), port, npeers,
-		skEnv && skEnv[0] ? "Ed25519 per-node keys" : secret && secret[0] ? "shared secret (legacy)" : "NO - source-IP allowlist mode" );
+	// The "configured" line (with the auth mode) is printed by the worker once
+	// it has actually loaded the keys; see workerMain.
 }
 
 // Begin/Player/End build one outgoing state tick; called at ~10Hz.
@@ -1377,12 +1540,13 @@ void RS_MirrorLocalChat( const char *name, const char *text )
 	// TYPE "~RSACT~ rec 0 1 12345 map" and have every node print a fake world
 	// record. Defuse the sentinel on the way out: peers skip leading
 	// whitespace when tokenising, so look past it too, and break the '~'.
-	// (Activity is sent by the gametype via RS_MirrorEvent directly, never
-	// through here, so real feed entries are unaffected.)
-	std::string body( text );
-	size_t first = body.find_first_not_of( " \t" );
-	if( first != std::string::npos && body.compare( first, 7, "~RSACT~" ) == 0 )
-		body[first] = '-';
+	// The receiver tokenises with the engine parser, which also skips comments,
+	// quotes and control bytes, so a prefix-only check was bypassable; the
+	// receiver is being tightened separately, but the sender must not rely on
+	// that. defuseActivitySentinel sanitizes first and then breaks EVERY
+	// occurrence. (Activity is sent by the gametype via RS_MirrorEvent
+	// directly, never through here, so real feed entries are unaffected.)
+	std::string body = defuseActivitySentinel( text );
 	RS_MirrorEvent( "C", name, body.c_str() );
 }
 

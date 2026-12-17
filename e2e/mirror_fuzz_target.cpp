@@ -1,8 +1,9 @@
 /*
  * ASan/UBSan fuzz target for the mesh receive/parse path.
  *
- * Links the REAL g_rs_mirror.cpp, configures it in no-secret (source-IP
- * allowlist) mode with 127.0.0.1 as the only peer, then stays alive draining
+ * Links the REAL g_rs_mirror.cpp, configures it in the LAN-only insecure mode
+ * (no keys, no secret, RS_MIRROR_INSECURE_LAN=1: source-IP allowlist) with
+ * 127.0.0.1 as the only peer, then stays alive draining
  * the game-thread consume natives while an external fuzzer (mirror_fuzz.py)
  * floods the bound UDP port from 127.0.0.1. Every malformed datagram therefore
  * passes the IP allowlist and reaches the full header + body parser on the
@@ -39,8 +40,14 @@ int main( int argc, char **argv )
 	int port = atoi( argv[1] );
 	int seconds = atoi( argv[2] );
 
-	// no secret => source-IP allowlist; 127.0.0.1 peer accepts the fuzzer's
-	// packets so they reach the parser without needing a valid HMAC.
+	// An unauthenticated ("-" mac) datagram is only accepted with no keys, no
+	// secret AND RS_MIRROR_INSECURE_LAN=1 (source-IP allowlist). Set exactly that
+	// so the fuzzer's packets from 127.0.0.1 reach the parser without a MAC.
+	unsetenv( "RS_MIRROR_SIGN_KEY" );
+	unsetenv( "RS_MIRROR_PEER_KEYS" );
+	unsetenv( "RS_MIRROR_ACCEPT_LEGACY" );
+	unsetenv( "RS_MIRROR_PEER_IP_FILTER" );
+	setenv( "RS_MIRROR_INSECURE_LAN", "1", 1 );
 	RS_MirrorConfigure( "HOST", "", port, "127.0.0.1:9", "fuzzmap" );
 
 	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds( seconds );

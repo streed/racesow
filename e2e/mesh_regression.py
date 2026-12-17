@@ -49,6 +49,19 @@ def check(cid, cat, sev, passed, detail=""):
 # ---------------------------------------------------------------------------
 # wire helpers
 # ---------------------------------------------------------------------------
+# The receiver keeps a per-tag anti-replay window over (ts, seq): a seq it has
+# already accepted, or one far behind the newest, is silently dropped. So every
+# datagram a test sends gets the next seq for its tag (a counter starting at a
+# random value, so reruns do not collide with a previous run's window); only
+# tests that deliberately choose a seq/ts pass one explicitly.
+_SEQ = {}
+
+def next_seq(tag):
+    if tag not in _SEQ:
+        _SEQ[tag] = random.randint(1, 2**30)
+    _SEQ[tag] += 1
+    return _SEQ[tag]
+
 def sign(secret, ts, seq, typ, tag, mapn, body):
     canon = "%d %d %s %s %s\n%s" % (ts, seq, typ, tag, mapn, body)
     mac = hmac.new(secret.encode(), canon.encode(), hashlib.sha256).digest()[:16].hex() if secret else "-"
@@ -63,12 +76,12 @@ def state_body(name, flags=1, x=100.0, y=200.0, z=64.0):
 
 def send_state(node, tag, name, mapn=MAP, seq=None, ts=None, secret=SECRET, body=None):
     ts = ts if ts is not None else int(time.time())
-    seq = seq if seq is not None else random.randint(1, 2**31)
+    seq = seq if seq is not None else next_seq(tag)
     send(node, sign(secret, ts, seq, "S", tag, mapn, body if body is not None else state_body(name)))
 
 def send_event(node, tag, kind, eseq, name, text="", mapn=MAP, seq=None, ts=None, secret=SECRET):
     ts = ts if ts is not None else int(time.time())
-    seq = seq if seq is not None else random.randint(1, 2**31)
+    seq = seq if seq is not None else next_seq(tag)
     body = "%s %d\t%s\t%s\n" % (kind, eseq, name, text)
     send(node, sign(secret, ts, seq, "E", tag, mapn, body))
 
@@ -202,7 +215,8 @@ def phase2():
     check("proto-empty-tag-robust", "security", "medium",
           alive("A") and info is not None and "\\" not in ms and '"' not in ms,
           "empty-tag datagram caused no crash / no corruption")
-    # 2.4 clock skew outside +/-60s dropped
+    # 2.4 clock skew outside +/-60s dropped (explicit ts; the seq stays fresh,
+    # so only the skew gate can be what drops it, not the replay window)
     tok = "SKEW" + NONCE
     send_event("A", "ZZ", "C", random.randint(1, 2**31), "prober", tok, ts=int(time.time()) + 9999)
     time.sleep(1.0)
@@ -222,7 +236,9 @@ def phase2():
     time.sleep(0.5)
     check("proto-oversized-dropped", "security", "high", alive("A") and not probe_seen("A", tok),
           "oversized datagram rejected, node A alive")
-    # 2.7 event dedup: same eseq twice -> chat logged once
+    # 2.7 event dedup: same eseq twice -> chat logged once. Each send gets a
+    # FRESH header seq (send_event default), so this exercises the event-level
+    # dedup, not the header replay window (that is 2.7b below).
     tok = "DEDUP" + NONCE
     eseq = random.randint(1, 2**31)
     send_event("A", "ZZ", "C", eseq, "prober", tok)
@@ -235,6 +251,19 @@ def phase2():
     n_seen = sum(1 for ln in lg.splitlines() if "event type=1" in ln and tok in ln)
     check("proto-event-dedup", "security", "high", n_seen == 1,
           "duplicate eventseq delivered %d time(s) (want 1)" % n_seen)
+    # 2.7b header replay: the IDENTICAL datagram (same ts/seq, valid MAC) sent
+    # twice -> the per-tag anti-replay window drops the second, chat logged once.
+    tok = "REPLAY" + NONCE
+    pkt = sign(SECRET, int(time.time()), next_seq("ZZ"), "E", "ZZ", MAP,
+               "C %d\tprober\t%s\n" % (random.randint(1, 2**31), tok))
+    send("A", pkt)
+    time.sleep(0.3)
+    send("A", pkt)  # byte-identical replay
+    time.sleep(1.0)
+    lg = dlogs("A", "10s")
+    n_seen = sum(1 for ln in lg.splitlines() if "event type=1" in ln and tok in ln)
+    check("proto-replay-dropped", "security", "high", n_seen == 1,
+          "identical datagram replayed; delivered %d time(s) (want 1)" % n_seen)
     # 2.8 token sanitization: control/backslash/quote in name -> no crash, getstatus valid
     weird = "ZZ\\bad\"name\t" + NONCE
     send_state("A", "ZZ", weird)
@@ -283,7 +312,7 @@ def phase5_caps():
             s.sendto(b"RSM1 deadbeefdeadbeefdeadbeefdeadbeef 0 %d E X mapx\nC 1\tn\thi\n" % i,
                      (NODES["A"]["ip"], 44450))
         else:
-            s.sendto(sign(SECRET, int(time.time()), i, "S", "FL", MAP, state_body("f%d" % i)),
+            s.sendto(sign(SECRET, int(time.time()), next_seq("FL"), "S", "FL", MAP, state_body("f%d" % i)),
                      (NODES["A"]["ip"], 44450))
     s.close(); time.sleep(1.0)
     info, _ = getstatus("A")
@@ -303,9 +332,9 @@ def phase3():
     # 3.1 remote player -> bot spawns on same map
     runner = "RUN" + NONCE
     def stream(tag, name, mapn=MAP, n=25, node="A"):
-        base = random.randint(1, 2**31)
         for i in range(n):
-            send_state(node, tag, name, mapn=mapn, seq=base + i,
+            # in-order, consecutive seqs for this tag (next_seq), so every row passes the replay window
+            send_state(node, tag, name, mapn=mapn,
                        body=state_body(name, x=100.0 + i * 20))
             time.sleep(0.1)
     import threading

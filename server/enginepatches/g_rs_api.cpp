@@ -37,6 +37,8 @@
 #include <thread>
 #include <vector>
 
+#include <sys/stat.h>
+
 namespace {
 
 enum RequestType {
@@ -54,7 +56,9 @@ enum RequestType {
 	REQ_GET_SAVEDSTART, // one player's saved start(s) on the current map -> per-slot (RS_ApiPollSavedStart)
 	REQ_GET_AWARDS,     // one player's fresh "achievement unlocked" rows -> per-slot (RS_ApiPollAwards)
 	REQ_GET_TOURNEY,    // current/next tournament + its map pool -> in memory (RS_ApiPollTourney)
-	REQ_POST_TJOIN      // tournament entry redeem -> per-slot REPLY body (RS_ApiPollTourneyJoin)
+	REQ_POST_TJOIN,     // tournament entry redeem -> per-slot REPLY body (RS_ApiPollTourneyJoin)
+	REQ_POST_LOW        // player-triggered, repeatable, cheap-to-lose POSTs: saved start / clear
+	                    // start, map flag. Never spooled; first POST evicted when the queue is full.
 };
 
 // note: no default member initializers — the game module builds as C++11,
@@ -496,6 +500,11 @@ std::string spoolPath()
 // the player to type the command again, never for the server to remember it
 // across a restart.
 //
+// REQ_POST_LOW is refused for the same reason (a player can generate them at
+// will, and spooling them would let one player fill the spool and push other
+// players' finishes out of it): a low-priority POST lost at queue overflow or
+// at shutdown is acceptable, the player simply repeats the command.
+//
 // Callers select a REQ_POST_REPORT before calling (makeRoomLocked's ladder, and
 // the shutdown drain's report branch), so the guard should never fire — it is
 // the backstop that made the old queue-full path merely lose a tournament join
@@ -520,41 +529,180 @@ void spoolReport( const ApiRequest &req )
 	fprintf( stderr, "rs_api: spooled undeliverable report for redelivery next boot\n" );
 }
 
-// Load (and remove) the spool left by a previous run. The auth token is NOT
-// persisted to disk; redelivery uses the container's INGEST_TOKEN env, which
-// is the same secret the gametype passes on live reports.
-std::vector<ApiRequest> loadSpool()
+// Load the spool left by a previous run. The auth token is NOT persisted to
+// disk; redelivery uses the container's INGEST_TOKEN env, which is the same
+// secret the gametype passes on live reports.
+//
+// At most SPOOL_LOAD_MAX lines are loaded per boot, and a line that was not
+// loaded is NEVER destroyed: it is written back to the spool for the next boot.
+// (This used to remove() the whole file after the first 128 lines, silently
+// destroying the rest.) Race finishes are preferred: a finish line is one whose
+// body contains "records":[ - only RS_ApiReportRace emits that - and all of them
+// are picked before any other report line, so a pile of junk ahead of a finish
+// cannot crowd it out of the budget. The returned vector is in original file
+// order among the picked lines.
+//
+// Lines left on disk are re-tried on the NEXT boot only (same cadence as
+// before); nothing re-reads the spool while the server runs.
+//
+// Only the bytes present when the file was opened (fstat size) are considered,
+// and only '\n'-terminated lines: a partial last line belongs to a concurrent
+// writer (makeRoomLocked appends on the game thread) and is preserved. The
+// rewrite goes to <spool>.tmp first; then, under s->mutex when s is given (the
+// appender holds the same mutex), whatever was appended after `consumed` is
+// copied onto the temp file and it is renamed over the spool. Any failure
+// leaves the original spool untouched and returns nothing (not delivered this
+// boot, nothing lost, nothing duplicated).
+std::vector<ApiRequest> loadSpool( ApiState *s = nullptr )
 {
 	std::vector<ApiRequest> out;
 	std::string path = spoolPath();
 	FILE *f = fopen( path.c_str(), "rb" );
 	if( !f )
 		return out;
-	const char *token = getenv( "INGEST_TOKEN" );
+	struct stat st;
+	if( fstat( fileno( f ), &st ) != 0 ) {
+		fprintf( stderr, "rs_api: cannot stat report spool %s - leaving it alone\n", path.c_str() );
+		fclose( f );
+		return out;
+	}
+	const size_t limit = (size_t)st.st_size;
+
+	struct SpoolLine {
+		std::string line;
+		bool finish;
+		bool picked;
+	};
+	std::vector<SpoolLine> lines;
 	std::string line;
 	size_t skipped = 0;
+	size_t consumed = 0; // offset just past the last '\n' within `limit`
+	size_t pos = 0;
 	int c;
-	while( ( c = fgetc( f ) ) != EOF ) {
+	while( pos < limit && ( c = fgetc( f ) ) != EOF ) {
+		pos++;
 		if( c != '\n' ) {
 			if( line.size() < SPOOL_LINE_MAX )
 				line += (char)c; // oversized lines saturate and are rejected below
 			continue;
 		}
+		consumed = pos;
 		size_t tab = line.find( '\t' );
 		if( tab != std::string::npos && tab > 0 && tab + 1 < line.size() &&
-			line.size() < SPOOL_LINE_MAX && out.size() < SPOOL_LOAD_MAX ) {
-			out.push_back( ApiRequest{ line.substr( 0, tab ), token ? token : "",
-				line.substr( tab + 1 ), 0, REQ_POST_REPORT, "", 0, 0 } );
+			line.size() < SPOOL_LINE_MAX ) {
+			SpoolLine sl;
+			sl.line = line;
+			sl.finish = line.find( "\"records\":[", tab + 1 ) != std::string::npos;
+			sl.picked = false;
+			lines.push_back( std::move( sl ) );
 		} else if( !line.empty() ) {
 			skipped++;
 		}
 		line.clear();
 	}
 	fclose( f );
-	remove( path.c_str() );
-	if( !out.empty() || skipped )
-		fprintf( stderr, "rs_api: re-queued %zu spooled report(s), skipped %zu\n",
-			out.size(), skipped );
+
+	// Nothing complete in the file (e.g. only a partial line from a writer in
+	// flight): leave it exactly as it is.
+	if( consumed == 0 )
+		return out;
+
+	size_t picked = 0;
+	for( size_t i = 0; i < lines.size() && picked < SPOOL_LOAD_MAX; i++ )
+		if( lines[i].finish ) {
+			lines[i].picked = true;
+			picked++;
+		}
+	for( size_t i = 0; i < lines.size() && picked < SPOOL_LOAD_MAX; i++ )
+		if( !lines[i].picked ) {
+			lines[i].picked = true;
+			picked++;
+		}
+
+	// Write back everything not picked.
+	std::string tmp = path + ".tmp";
+	bool ok = true;
+	size_t left = 0;
+	FILE *t = fopen( tmp.c_str(), "wb" );
+	if( !t ) {
+		ok = false;
+	} else {
+		for( size_t i = 0; i < lines.size() && ok; i++ ) {
+			if( lines[i].picked )
+				continue;
+			if( fwrite( lines[i].line.data(), 1, lines[i].line.size(), t ) != lines[i].line.size() ||
+				fputc( '\n', t ) == EOF )
+				ok = false;
+			else
+				left++;
+		}
+		if( fclose( t ) != 0 )
+			ok = false;
+	}
+	if( !ok ) {
+		fprintf( stderr, "rs_api: cannot write %s - leaving the report spool for the next boot\n", tmp.c_str() );
+		remove( tmp.c_str() );
+		return std::vector<ApiRequest>();
+	}
+
+	// Swap: append what the game thread added since we read, then rename.
+	{
+		std::unique_lock<std::mutex> lock;
+		if( s )
+			lock = std::unique_lock<std::mutex>( s->mutex );
+		bool swapped = true;
+		FILE *cur = fopen( path.c_str(), "rb" );
+		if( !cur ) {
+			// The spool vanished under us: nothing to preserve beyond the temp.
+			swapped = ( left == 0 ) ? true : ( rename( tmp.c_str(), path.c_str() ) == 0 );
+			if( left == 0 )
+				remove( tmp.c_str() );
+		} else {
+			FILE *app = fopen( tmp.c_str(), "ab" );
+			if( !app || fseek( cur, (long)consumed, SEEK_SET ) != 0 ) {
+				swapped = false;
+			} else {
+				char buf[8192];
+				size_t n;
+				while( swapped && ( n = fread( buf, 1, sizeof( buf ), cur ) ) > 0 )
+					if( fwrite( buf, 1, n, app ) != n )
+						swapped = false;
+				if( ferror( cur ) )
+					swapped = false;
+			}
+			if( app && fclose( app ) != 0 )
+				swapped = false;
+			fclose( cur );
+			if( swapped ) {
+				struct stat ts;
+				if( stat( tmp.c_str(), &ts ) != 0 ) {
+					swapped = false;
+				} else if( ts.st_size == 0 ) {
+					remove( tmp.c_str() );
+					remove( path.c_str() );
+				} else if( rename( tmp.c_str(), path.c_str() ) != 0 ) {
+					swapped = false;
+				}
+			}
+		}
+		if( !swapped ) {
+			fprintf( stderr, "rs_api: cannot replace report spool %s - leaving it for the next boot\n", path.c_str() );
+			remove( tmp.c_str() );
+			return std::vector<ApiRequest>();
+		}
+	}
+
+	const char *token = getenv( "INGEST_TOKEN" );
+	for( size_t i = 0; i < lines.size(); i++ ) {
+		if( !lines[i].picked )
+			continue;
+		size_t tab = lines[i].line.find( '\t' );
+		out.push_back( ApiRequest{ lines[i].line.substr( 0, tab ), token ? token : "",
+			lines[i].line.substr( tab + 1 ), 0, REQ_POST_REPORT, "", 0, 0 } );
+	}
+	if( !out.empty() || skipped || left )
+		fprintf( stderr, "rs_api: re-queued %zu spooled report(s), skipped %zu, %zu left on disk for the next boot\n",
+			out.size(), skipped, left );
 	return out;
 }
 
@@ -574,16 +722,21 @@ std::vector<ApiRequest> loadSpool()
 //     still named exactly two, so a queue holding a MOTD or ranks fetch looked
 //     "all reports" to it and it spooled a finish instead of dropping a fetch
 //     it could have reissued 30 seconds later.
-//  2. The oldest REPORT, to the on-disk spool, where the next boot redelivers
+//  2. The oldest REQ_POST_LOW (saved start / clear start, map flag), simply
+//     dropped. Those are player-triggered and repeatable, so a player can spam
+//     them at will; before this tier they shared REQ_POST_REPORT and a flood
+//     of /savestart pushed other players' race finishes into the spool (and,
+//     past the boot reload cap, out of existence). Never spooled.
+//  3. The oldest REPORT, to the on-disk spool, where the next boot redelivers
 //     it. A finish happens once, so it is never simply dropped.
-//  3. Only if the queue is nothing but tournament joins: the oldest of those.
+//  4. Only if the queue is nothing but tournament joins: the oldest of those.
 //     A join cannot be spooled (replaying a sign-up on the next boot would
 //     answer a slot whose occupant has long since left — see ApiState) and its
 //     player is waiting on the reply, so it outranks a report here and is
 //     dropped only when there is no other candidate at all. The gametype times
 //     a pending join out, and the player can type the command again.
 //
-// Note step 2 scans for a REPORT rather than taking queue.front(): the front
+// Note step 3 scans for a REPORT rather than taking queue.front(): the front
 // could be a tournament join, which spoolReport() correctly refuses to write —
 // so the old "spool the front, then pop it" pair silently discarded that join,
 // exactly the outcome the ladder above exists to avoid.
@@ -593,7 +746,18 @@ void makeRoomLocked( ApiState *s )
 		return;
 
 	for( std::deque<ApiRequest>::iterator it = s->queue.begin(); it != s->queue.end(); ++it ) {
-		if( it->type != REQ_POST_REPORT && it->type != REQ_POST_TJOIN ) {
+		if( it->type != REQ_POST_REPORT && it->type != REQ_POST_TJOIN && it->type != REQ_POST_LOW ) {
+			s->queue.erase( it );
+			return;
+		}
+	}
+
+	for( std::deque<ApiRequest>::iterator it = s->queue.begin(); it != s->queue.end(); ++it ) {
+		if( it->type == REQ_POST_LOW ) {
+			// Rate-limited: a spammer would otherwise flood stderr too.
+			static unsigned lowDrops = 0;
+			if( lowDrops++ % 100 == 0 )
+				fprintf( stderr, "rs_api: queue full, dropping a low-priority POST (saved start / flag)\n" );
 			s->queue.erase( it );
 			return;
 		}
@@ -741,7 +905,7 @@ void workerMain( ApiState *s )
 {
 	// Redeliver anything a previous run had to spool (deploy/outage overlap).
 	{
-		std::vector<ApiRequest> spooled = loadSpool();
+		std::vector<ApiRequest> spooled = loadSpool( s );
 		if( !spooled.empty() ) {
 			std::lock_guard<std::mutex> lock( s->mutex );
 			for( size_t i = 0; i < spooled.size(); i++ )
@@ -1478,14 +1642,15 @@ __attribute__(( destructor )) void rsApiShutdown()
 
 // Enqueue any fire-and-forget POST (shared by all the report natives).
 // makeRoomLocked decides what gives way when the queue is full.
-static void rsQueuePost( const char *url, const char *token, std::string &&body )
+static void rsQueuePost( const char *url, const char *token, std::string &&body,
+	int type = REQ_POST_REPORT )
 {
 	ApiState *s = ensureStarted();
 	{
 		std::lock_guard<std::mutex> lock( s->mutex );
 		makeRoomLocked( s );
 		s->queue.push_back( ApiRequest{ url, token ? token : "", std::move( body ), 0,
-			REQ_POST_REPORT, "", 0, 0 } );
+			type, "", 0, 0 } );
 	}
 	s->cv.notify_one();
 }
@@ -1644,7 +1809,7 @@ void RS_ApiFlag( const char *url, const char *token, const char *mapname,
 	jsonEscapeInto( body, login ? login : "" );
 	body += "\"}";
 
-	rsQueuePost( url, token, std::move( body ) );
+	rsQueuePost( url, token, std::move( body ), REQ_POST_LOW );
 }
 
 /*
@@ -2702,7 +2867,7 @@ void RS_ApiSaveStart( const char *url, const char *token, const char *mapname,
 	jsonEscapeInto( body, coords ? coords : "" );
 	body += "\"}";
 
-	rsQueuePost( url, token, std::move( body ) );
+	rsQueuePost( url, token, std::move( body ), REQ_POST_LOW );
 }
 
 
