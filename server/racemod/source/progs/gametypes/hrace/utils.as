@@ -137,6 +137,41 @@ bool RACE_MapNameOk( const String &in name )
     return true;
 }
 
+// One shared cooldown for every command that walks the whole installed-map
+// list (GetMapsByPattern visits ~4,700 maps): maplist, prerandmap, a randmap
+// callvote's draw, meshvote <pattern> and tourneyvote. A refused callvote starts
+// no vote, so the engine's own vote cooldown never covers the failing case.
+const uint POOLWALK_COOLDOWN_MS = 2000;
+uint[] lastPoolWalkTime( maxClients );
+
+// Start this slot's pool-walk cooldown now.
+void RACE_PoolWalkStamp( Client@ client )
+{
+    if ( @client == null || client.playerNum < 0 || client.playerNum >= maxClients )
+        return;
+    lastPoolWalkTime[client.playerNum] = levelTime;
+}
+
+// True (and tells the player) if this slot walked the pool within the window;
+// otherwise stamps now (unless stamp is false) and returns false. A null client
+// is never throttled.
+bool RACE_PoolWalkThrottled( Client@ client, bool stamp = true )
+{
+    if ( @client == null )
+        return false;
+    int pn = client.playerNum;
+    if ( pn < 0 || pn >= maxClients )
+        return false;
+    if ( lastPoolWalkTime[pn] != 0 && levelTime - lastPoolWalkTime[pn] < POOLWALK_COOLDOWN_MS )
+    {
+        client.printMessage( S_COLOR_RED + "Please wait a moment before searching maps again.\n" );
+        return true;
+    }
+    if ( stamp )
+        lastPoolWalkTime[pn] = levelTime;
+    return false;
+}
+
 String[] GetMapsByPattern( String@ pattern, String@ ignore = null )
 {
     String[] maps;

@@ -39,6 +39,7 @@ String mvMaster = "";   // tag of the originating (master) server
 bool mvIsMaster = false;
 uint mvDeadline = 0;    // realTime the vote closes
 int[] mvBallot( maxClients ); // per local client: 0 none, 1 yes, 2 no
+int mvStarter = -1;     // playerNum that opened the vote here (-1: none / a peer's vote)
 
 // master-only aggregation: latest subtotal per peer tag (parallel arrays)
 String[] mvTagList;
@@ -136,7 +137,7 @@ void RACE_MeshVoteLocalCounts( int &out yes, int &out no, int &out elig )
 void RACE_MeshVoteReset( uint cooldownMs )
 {
     mvActive = false;
-    mvVoteId = ""; mvMap = ""; mvMaster = ""; mvIsMaster = false;
+    mvVoteId = ""; mvMap = ""; mvMaster = ""; mvIsMaster = false; mvStarter = -1;
     for ( int i = 0; i < maxClients; i++ )
         mvBallot[i] = 0;
     mvTagList.resize( 0 ); mvTagYes.resize( 0 ); mvTagNo.resize( 0 ); mvTagElig.resize( 0 );
@@ -222,6 +223,7 @@ void RACE_MeshVoteOpen( Client@ client, const String &in map, const String &in c
     mvActive = true;
     mvIsMaster = true;
     mvMaster = rsMirrorTag.string;
+    mvStarter = client.playerNum;
     mvVoteId = rsMirrorTag.string + ":" + levelTime;
     mvMap = map;
     mvDeadline = realTime + MESHVOTE_DURATION;
@@ -368,6 +370,18 @@ bool Cmd_MeshVoteSync( Client@ client, const String &in argsString )
     return true;
 }
 
+// A player left: the slot's next occupant must not inherit their ballot (or the
+// right to cancel their vote). The tally is recomputed from mvBallot on the next
+// tally tick, so clearing is enough.
+void RACE_MeshVoteClientLeft( int playerNum )
+{
+    if ( playerNum < 0 || playerNum >= maxClients )
+        return;
+    mvBallot[playerNum] = 0;
+    if ( playerNum == mvStarter )
+        mvStarter = -1;
+}
+
 bool Cmd_MeshVote( Client@ client, const String &cmdString, const String &argsString, int argc )
 {
     if ( !RACE_MirrorEnabled() )
@@ -430,6 +444,13 @@ bool Cmd_MeshVote( Client@ client, const String &cmdString, const String &argsSt
             client.printMessage( "Only the server that started the vote can cancel it.\n" );
             return true;
         }
+        // Only the player who opened it (the code base has no operator notion;
+        // the server console can still end the vote by other means).
+        if ( client.playerNum != mvStarter )
+        {
+            client.printMessage( "Only the player who started the vote can cancel it.\n" );
+            return true;
+        }
         RS_MirrorEvent( "R", mvVoteId, "FAIL cancelled" );
         RACE_MeshVoteAnnounce( "vote cancelled by " + client.name );
         RACE_MeshVoteReset( MESHVOTE_COOLDOWN );
@@ -454,6 +475,8 @@ bool Cmd_MeshVote( Client@ client, const String &cmdString, const String &argsSt
     // map, so every server votes on — and switches to — the same one.
     if ( RACE_IsWeaponFilter( rawArg ) || rawArg.locate( "*", 0 ) < rawArg.length() )
     {
+        if ( RACE_PoolWalkThrottled( client ) )
+            return true;
         Cvar mapnameVar( "mapname", "", 0 );
         String current = mapnameVar.string; // local String (matches GetMapsByFilter's String@ param)
         String[] maps = GetMapsByFilter( rawArg, current );
@@ -514,6 +537,7 @@ void RACE_MeshVoteOnEvent( int type, const String &in tag, const String &in name
         mvActive = true;
         mvIsMaster = false;
         mvMaster = tag;
+        mvStarter = -1;
         mvVoteId = voteId;
         mvMap = map;
         mvDeadline = realTime + durSec * 1000;

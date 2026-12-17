@@ -1320,6 +1320,9 @@ bool RACE_MetaSomeoneRacing( Client @except )
 // them. Nothing here is a vote: a route is cheap to re-deal and any seed can
 // be dealt again at any time, which is what makes the board's seed column
 // useful in the first place.
+const uint META_DEAL_COOLDOWN_MS = 10000;
+uint metaLastDeal = 0;
+
 bool RACE_MetaCommand( Client @client, const String &cmdString, const String &argsString, int argc )
 {
     if ( cmdString != "seed" && cmdString != "newseed" )
@@ -1377,6 +1380,16 @@ bool RACE_MetaCommand( Client @client, const String &cmdString, const String &ar
                 + "Try again in a moment.\n" );
         return true;
     }
+
+    // Re-dealing rebuilds the course and respawns everyone, so it is limited
+    // for the whole server, not per player (five players alternating would
+    // otherwise re-deal five times as often).
+    if ( metaLastDeal != 0 && levelTime - metaLastDeal < META_DEAL_COOLDOWN_MS )
+    {
+        client.printMessage( S_COLOR_ORANGE + "seed: a course was just dealt - try again in a few seconds.\n" );
+        return true;
+    }
+    metaLastDeal = levelTime;
 
     RACE_MetaNewRoute( want );
     G_PrintMsg( null, S_COLOR_ORANGE + client.name + S_COLOR_ORANGE

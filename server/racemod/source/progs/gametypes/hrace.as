@@ -472,8 +472,12 @@ void GT_ScoreEvent( Client@ client, const String &score_event, const String &arg
             if ( rsRecordDemos.boolean )
                 client.demoCancel();
             RACE_MirrorPlayerLeft( client );
+            // a dropped mirror bot (e.g. kicked) must stop being driven
+            RACE_MirrorBotDisconnected( client );
             // report their uncounted race starts before the slot is reused
             RACE_FlushAttempts( client );
+            // drop their mesh-vote ballot so the slot's next occupant doesn't inherit it
+            RACE_MeshVoteClientLeft( client.playerNum );
             // free their /mark dummy now, while the handle is still valid —
             // otherwise the edict stays orphaned in the world until map change
             // (and SVF_ONLYOWNER would show it to the slot's next occupant)
@@ -540,6 +544,7 @@ void GT_PlayerRespawn( Entity@ ent, int old_team, int new_team )
         if ( !Pending_AnyRacing() )
         {
           pending_endmatch = false;
+          pending_endmatch_since = 0;
           match.launchState(MATCH_STATE_POSTMATCH);
         }
 
@@ -691,6 +696,28 @@ void GT_ThinkRules()
     // before the postmatch early-return, so cross-server chat/ghosts keep
     // flowing while the scoreboard is up
     RACE_MirrorThink();
+
+    // Overtime (a map vote passed while someone is racing) ends at the cap:
+    // same exit as when the last racer finishes (see GT_PlayerRespawn). The
+    // runs still going are cancelled first: launchState asks
+    // GT_MatchStateFinished again, and Pending_AnyRacing would otherwise just
+    // re-open the overtime.
+    if ( pending_endmatch && levelTime - pending_endmatch_since >= OVERTIME_MAX_MS )
+    {
+        G_PrintMsg( null, S_COLOR_ORANGE + "Overtime limit reached - ending the match.\n" );
+        for ( int i = 0; i < maxClients; i++ )
+        {
+            Client@ c = G_GetClient( i );
+            if ( c.state() < CS_SPAWNED || RACE_IsPuppetNum( i ) )
+                continue;
+            Player@ p = RACE_GetPlayer( c );
+            if ( p.inRace )
+                p.cancelRace();
+        }
+        pending_endmatch = false;
+        pending_endmatch_since = 0;
+        match.launchState( MATCH_STATE_POSTMATCH );
+    }
 
     // The meta map's dealer: keeps the route built a few pieces ahead of
     // whoever is furthest along. No-op on every other map (metamap.as).
@@ -858,6 +885,10 @@ void GT_ThinkRules()
         // unless they turned it on, and self-throttled to SLICK_SCAN_INTERVAL
         // and to actually changing cell.
         player.updateSlickMarkers();
+        // a racing (non-practice) player in noclip / frozen invalidates the run
+        if ( player.inRace && !player.practicing && client.getEnt().health > 0
+                && ( client.getEnt().moveType == MOVETYPE_NOCLIP || client.getEnt().moveType == MOVETYPE_NONE ) )
+            player.runTainted = true;
         if ( player.inRace || ( player.practicing && player.recalled && client.getEnt().health > 0 ) )
         {
             if ( client.getEnt().moveType == MOVETYPE_NONE )
@@ -1103,6 +1134,10 @@ void RACE_TvDirectorThink()
 }
 
 bool pending_endmatch = false;
+// Hard cap on overtime: a racer who never finishes must not hold the server
+// (and its map vote) forever. levelTime when the overtime began.
+const uint OVERTIME_MAX_MS = 180000; // 3 min
+uint pending_endmatch_since = 0;
 
 // The game has detected the end of the match state, but it
 // doesn't advance it before calling this function.
@@ -1148,6 +1183,7 @@ bool GT_MatchStateFinished( int incomingMatchState )
       {
         G_AnnouncerSound( null, G_SoundIndex( "sounds/announcer/overtime/overtime" ), GS_MAX_TEAMS, false, null );
         pending_endmatch = true;
+        pending_endmatch_since = levelTime;
         return false;
       }
     }

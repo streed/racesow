@@ -29,6 +29,28 @@
 Cvar rsApiSavedStartGetUrl( "rs_api_savedstart_get_url", "", 0 );
 Cvar rsApiSavedStartPostUrl( "rs_api_savedstart_post_url", "", 0 );
 
+// Per-slot cooldown shared by /savestart and /clearstart: each one queues an HTTP
+// POST through the engine's bounded API queue, so unthrottled spam would evict
+// other players' finishes. Indexed by playerNum; a reused slot only inherits a
+// few seconds of wait.
+uint[] lastSavedStartPost( maxClients );
+const uint SAVEDSTART_COOLDOWN_MS = 3000;
+
+// True (and tells the player) when this slot posted a saved start too recently.
+bool RACE_SavedStartThrottled( Client@ client )
+{
+    int pn = client.playerNum;
+    if ( pn < 0 || pn >= maxClients )
+        return true;
+    if ( lastSavedStartPost[pn] != 0 && levelTime - lastSavedStartPost[pn] < SAVEDSTART_COOLDOWN_MS )
+    {
+        uint secs = ( SAVEDSTART_COOLDOWN_MS - ( levelTime - lastSavedStartPost[pn] ) + 999 ) / 1000;
+        client.printMessage( S_COLOR_RED + "Please wait " + secs + " s before changing your saved start again.\n" );
+        return true;
+    }
+    return false;
+}
+
 // Issue a per-player saved-start fetch for the current map on join. No-op when the
 // feature is off, or for a fake client (mirror puppet / TV director). Keyed by the
 // player's slot; the parsed result is applied later from the think loop.
@@ -191,6 +213,9 @@ bool Cmd_SaveStart( Client@ client, const String &cmdString, const String &argsS
         return false;
     }
 
+    if ( RACE_SavedStartThrottled( client ) )
+        return false;
+
     Player@ player = RACE_GetPlayer( client );
     if ( !player.preRace() )
     {
@@ -215,6 +240,7 @@ bool Cmd_SaveStart( Client@ client, const String &cmdString, const String &argsS
 
     Cvar mapNameVar( "mapname", "", 0 );
     String mapName = mapNameVar.string.tolower();
+    lastSavedStartPost[client.playerNum] = levelTime;
     RS_ApiSaveStart( rsApiSavedStartPostUrl.string, rsApiToken.string, mapName,
         client.name, client.getMMLogin(), reverse ? "reverse" : "race",
         RACE_SavedStartCoords( slot0.location, slot0.angles ) );
@@ -234,11 +260,15 @@ bool Cmd_ClearStart( Client@ client, const String &cmdString, const String &args
         return false;
     }
 
+    if ( RACE_SavedStartThrottled( client ) )
+        return false;
+
     Player@ player = RACE_GetPlayer( client );
     bool reverse = player.reversed;
 
     Cvar mapNameVar( "mapname", "", 0 );
     String mapName = mapNameVar.string.tolower();
+    lastSavedStartPost[client.playerNum] = levelTime;
     // Empty coords => the web deletes the row for this (player, map, direction).
     RS_ApiSaveStart( rsApiSavedStartPostUrl.string, rsApiToken.string, mapName,
         client.name, client.getMMLogin(), reverse ? "reverse" : "race", "" );

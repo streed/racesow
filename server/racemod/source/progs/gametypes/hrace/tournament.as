@@ -836,6 +836,8 @@ uint raceTourneyPickMatches = 0;
  */
 bool Cmd_TourneyVote( Client@ client, const String &cmdString, const String &argsString, int argc )
 {
+    if ( RACE_PoolWalkThrottled( client ) )
+        return false;
     if ( rsApiTourneyUrl.string.length() == 0 )
     {
         client.printMessage( S_COLOR_RED + "Tournaments are not available on this server.\n" );

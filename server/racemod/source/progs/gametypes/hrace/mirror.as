@@ -189,6 +189,13 @@ void RACE_MirrorBroadcastActivity( const String &in actor, const String &in kind
 // mesh event kind, i.e. a small native change.)
 bool RACE_MirrorLooksLikeActivity( const String &in body )
 {
+    // The RAW body must start byte-exactly with "~RSACT~ " (what the sender
+    // emits): getToken skips comments / control bytes / quotes, so a token test
+    // alone would accept chat like  /**/~RSACT~ rec ...  or  "~RSACT~" rec ...
+    if ( body.length() < 8 )
+        return false;
+    if ( body.substr( 0, 8 ) != MESH_ACT_SENTINEL + " " )
+        return false;
     if ( body.getToken( 0 ) != MESH_ACT_SENTINEL )
         return false;
     String kind = body.getToken( 1 );
@@ -790,10 +797,29 @@ void RACE_MirrorRemoveBot( MirrorPlayer@ rp )
 {
     if ( rp.botSlot >= 0 )
     {
-        RACE_MirrorReleaseChasers( rp.botSlot, "[" + rp.server + S_COLOR_WHITE + "] " + rp.name
-                + S_COLOR_YELLOW + " left the race - spectating freely.\n" );
-        RS_MirrorBotRemove( rp.botSlot );
+        // Only touch the slot if it is still OUR bot: a kicked bot's slot may
+        // already belong to a human, who must not be dropped or released.
+        if ( RS_MirrorBotIs( rp.botSlot ) )
+        {
+            RACE_MirrorReleaseChasers( rp.botSlot, "[" + rp.server + S_COLOR_WHITE + "] " + rp.name
+                    + S_COLOR_YELLOW + " left the race - spectating freely.\n" );
+            RS_MirrorBotRemove( rp.botSlot );
+        }
         rp.botSlot = -1;
+    }
+}
+
+// A fake client was dropped (kicked, or our own removal): forget any roster
+// entry still pointing at its slot so the script never drives the slot's next
+// occupant. Called from the "disconnect" score event.
+void RACE_MirrorBotDisconnected( Client@ client )
+{
+    if ( @client == null || !RACE_MirrorIsFakeClient( client ) )
+        return;
+    for ( uint i = 0; i < mirrorPlayers.length(); i++ )
+    {
+        if ( mirrorPlayers[i].botSlot == client.playerNum )
+            mirrorPlayers[i].botSlot = -1;
     }
 }
 
@@ -843,6 +869,11 @@ void RACE_MirrorUpdateBots()
         // A racer<->spectator transition (or the player leaving our map) leaves
         // the held bot as the wrong kind: drop it and re-create it below on the
         // correct team. RACE_MirrorRemoveBot releases anyone chasing it.
+        // The bot we think we hold may have been kicked: RS_MirrorBotAdd marks
+        // the slot before returning, so a false here means it is really gone.
+        if ( rp.botSlot >= 0 && !RS_MirrorBotIs( rp.botSlot ) )
+            rp.botSlot = -1;
+
         if ( rp.botSlot >= 0 )
         {
             int haveKind = rp.botIsSpectator ? 1 : 0;

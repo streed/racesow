@@ -78,9 +78,20 @@ bool Cmd_CallvoteValidate( Client@ client, const String &cmdString, const String
             if ( @player == null )   // caller gone: nothing to offer
                 return false;
 
+            // Throttle only here, where a DRAW (a pool walk) happens, and only
+            // stamp the cooldown when the draw FAILS: a failing validation starts
+            // no vote, so the engine's vote cooldown never covers it, while a
+            // successful one opens a vote whose ~1 s re-validations must never be
+            // refused (they normally take the reuse path below anyway).
+            if ( RACE_PoolWalkThrottled( client, false ) )
+                return false;
+
             String pick = player.randomMap( pattern, false );
             if ( pick == "" )
+            {
+                RACE_PoolWalkStamp( client );
                 return false;
+            }
 
             randmap_matches = player.randmapMatches;
             randmap = pick;
@@ -451,6 +462,8 @@ bool Cmd_Mark( Client@ client, const String &cmdString, const String &argsString
 
 bool Cmd_PreRandmap( Client@ client, const String &cmdString, const String &argsString, int argc )
 {
+    if ( RACE_PoolWalkThrottled( client ) )
+        return false;
     Player@ player = RACE_GetPlayer( client );
     // The whole argument is the filter: a name pattern as before, or a strafe /
     // weapon filter (e.g. "strafe", "rl", "rl pg") resolved via GetMapsByFilter.
@@ -646,6 +659,9 @@ bool Cmd_Maplist( Client@ client, const String &cmdString, const String &argsStr
         client.printMessage( "maplist <* | pattern> [<page# | prev | next>]\n" );
         return false;
     }
+
+    if ( RACE_PoolWalkThrottled( client ) )
+        return false;
 
     String pattern = arg1;
 

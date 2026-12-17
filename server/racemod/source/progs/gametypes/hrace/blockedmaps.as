@@ -45,6 +45,9 @@ const uint API_BLOCKED_REFRESH_MS = 30 * 1000;
 // then one per refresh interval (same levelTime idiom as apiTopLastFetch).
 uint apiBlockedLastFetch = 0;
 String[] raceBlockedMaps; // lowercased, colour-stripped map names currently blocked
+// The same names as a set, so the per-map check in a ~4,700-map pool walk is a
+// lookup, not a scan. Written ONLY next to raceBlockedMaps in RACE_ParseBlockedList.
+Dictionary raceBlockedIndex;
 
 // --- Base-game maps that are not race maps -----------------------------------
 //
@@ -165,12 +168,7 @@ bool RACE_IsMapBlockedClean( const String &in key )
 {
     if ( RACE_IsStockNonRaceMapClean( key ) )
         return true;
-    for ( uint i = 0; i < raceBlockedMaps.length(); i++ )
-    {
-        if ( raceBlockedMaps[i] == key )
-            return true;
-    }
-    return false;
+    return raceBlockedIndex.exists( key );
 }
 
 // Why a map RACE_IsMapBlocked refused is unavailable, as one line of
@@ -192,6 +190,7 @@ String RACE_MapBlockedReason( const String &in mapName )
 void RACE_ParseBlockedList( const String &in text )
 {
     raceBlockedMaps.resize( 0 );
+    raceBlockedIndex.deleteAll();
     mapgenAsked.resize( 0 );
     // getToken() returns "" once the index passes the last token (same idiom as
     // the vote arg parsing). The cap is a defensive backstop against a
@@ -207,7 +206,9 @@ void RACE_ParseBlockedList( const String &in text )
                 mapgenAsked.insertLast( tok.substr( 1 ).removeColorTokens().tolower() );
             continue;
         }
-        raceBlockedMaps.insertLast( tok.removeColorTokens().tolower() );
+        String key = tok.removeColorTokens().tolower();
+        raceBlockedMaps.insertLast( key );
+        raceBlockedIndex.set( key, float( 1 ) );
     }
 }
 

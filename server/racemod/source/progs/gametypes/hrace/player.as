@@ -186,6 +186,9 @@ class Player
 
     bool inRace;
     bool postRace;
+    // Set when the player was in noclip / frozen (MOVETYPE_NOCLIP / _NONE) at any
+    // point of a non-practice run; completeRace() then refuses to count it.
+    bool runTainted;
 
     bool noclipSpawn;
     bool practicing;
@@ -691,6 +694,14 @@ class Player
             {
                 G_PrintMsg( ent, "Not available right now.\n" );
                 return false;
+            }
+            // A live run must not survive a fly-through-walls: cancel it first
+            // (setup before the timer starts is unaffected).
+            if ( this.inRace || this.postRace )
+            {
+                this.cancelRace();
+                this.runTainted = true;
+                G_PrintMsg( ent, "Run cancelled.\n" );
             }
             this.reverseSetup = true;
             ent.moveType = MOVETYPE_NOCLIP;
@@ -2045,6 +2056,7 @@ class Player
 
         this.currentCheckpoint = 0;
         this.inRace = true;
+        this.runTainted = false;
         RACE_AttemptStarted( this ); // every genuine start counts (racelog.as)
         this.startTime = this.timeStamp();
         this.runPositionCount = 0;
@@ -2612,6 +2624,21 @@ class Player
                 this.client.addAward( S_COLOR_CYAN + "Finished in practicemode!" );
                 this.practiceFinish = this.timeStamp();
             }
+            return;
+        }
+
+        // A run that spent any time in noclip / frozen is not a legitimate run
+        // (reverse /noclip flight to the start line, etc.): count nothing.
+        if ( !this.practicing && this.inRace )
+        {
+            uint mt = this.client.getEnt().moveType;
+            if ( mt == MOVETYPE_NOCLIP || mt == MOVETYPE_NONE )
+                this.runTainted = true;
+        }
+        if ( this.runTainted )
+        {
+            this.client.printMessage( S_COLOR_RED + "Run not counted: noclip was used during the run.\n" );
+            this.cancelRace();
             return;
         }
 
