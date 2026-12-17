@@ -11,6 +11,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import fs from "node:fs";
+import os from "node:os";
+import zlib from "node:zlib";
+import http from "node:http";
+import { execFile } from "node:child_process";
 import {
   parseDemoMeta,
   parseMatchScore,
@@ -112,4 +117,79 @@ test("parse rejects a demo whose finish time is missing or absurd", () => {
   assert.equal(parseMatchScore(noScore.matchscore), null);
   // Below the ingest floor -> would be rejected downstream.
   assert.ok(parseMatchScore("00-00-010") < MIN_TIME_MS);
+});
+
+// --- poison-pill handling: what the watcher (scripts/ingest-demos.sh) sees ---
+const META_JS = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "web", "demo-meta.mjs");
+const metaBlob = (o) =>
+  Buffer.concat([
+    Buffer.from([1, 2, 3, 0]),
+    ...Object.entries(o).flatMap(([k, v]) => [Buffer.from(k + "\0"), Buffer.from(v, "latin1"), Buffer.from("\0")]),
+    Buffer.alloc(64),
+  ]);
+function writeDemo(map) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "demometa-"));
+  const f = path.join(dir, "up.wdz20");
+  fs.writeFileSync(f, zlib.gzipSync(metaBlob({ mapname: map, matchname: "n", matchscore: "00-01-000", gametype: "hrace" })));
+  return f;
+}
+// Runs `demo-meta.mjs --ingest` against a fake ingest answering `status`.
+async function runIngest(file, status) {
+  let hits = 0;
+  const srv = http.createServer((q, r) => {
+    hits++;
+    q.resume();
+    r.statusCode = status;
+    r.end("{}");
+  });
+  await new Promise((ok) => srv.listen(0, "127.0.0.1", ok));
+  try {
+    const out = await new Promise((ok, bad) =>
+      execFile(
+        process.execPath,
+        [META_JS, "--ingest", file],
+        { env: { ...process.env, INGEST_URL: `http://127.0.0.1:${srv.address().port}/`, INGEST_TOKEN: "t" } },
+        (e, so) => (e ? bad(e) : ok(so))
+      )
+    );
+    const kv = {};
+    for (const l of out.split("\n")) {
+      const i = l.indexOf("=");
+      if (i > 0) kv[l.slice(0, i)] = l.slice(i + 1);
+    }
+    return { kv, hits };
+  } finally {
+    srv.close();
+  }
+}
+
+for (const [label, map] of [
+  ["dot-dot", "a..b"],
+  ["slash", "a/b"],
+  ["space", "my map"],
+  ["unicode", "caf\xe9"],
+  ["overlong", "a".repeat(200)],
+  ["leading dot", ".hidden"],
+]) {
+  test(`a demo whose map name is ${label} is rejected before any POST`, async () => {
+    await assert.rejects(parseDemoMeta(writeDemo(map)), /unacceptable map name/);
+    const { kv, hits } = await runIngest(writeDemo(map), 200);
+    assert.equal(kv.STATUS, "reject");
+    assert.match(kv.REASON, /map name/);
+    assert.equal(hits, 0);
+  });
+}
+
+test("ingest: HTTP 400 is reject, 5xx and 429 stay retryable, 200 is ok", async () => {
+  const f = writeDemo("goodmap");
+  assert.equal((await runIngest(f, 400)).kv.STATUS, "reject");
+  assert.equal((await runIngest(f, 422)).kv.STATUS, "reject");
+  const e500 = await runIngest(f, 500);
+  assert.equal(e500.kv.STATUS, "error");
+  assert.equal(e500.kv.HTTP, "500");
+  assert.equal((await runIngest(f, 429)).kv.STATUS, "error");
+  assert.equal((await runIngest(f, 408)).kv.STATUS, "error");
+  const ok = await runIngest(f, 200);
+  assert.equal(ok.kv.STATUS, "ok");
+  assert.equal(ok.kv.RELPATH, "goodmap/goodmap_n_00-01-000.wdz20");
 });

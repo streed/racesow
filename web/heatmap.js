@@ -28,6 +28,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
+import { Worker, isMainThread, workerData, parentPort } from "node:worker_threads";
 import { loadMapGeometry, renderMapBase, makeProject, fillBg, drawGrid, drawMarkers, THEME } from "./bsp.js";
 import { getMapIndex, rebuildMapIndex } from "./mapindex.js";
 
@@ -64,6 +65,11 @@ const BASE_BUDGET = clampInt(process.env.HEATMAP_BASE_BUDGET, 25, 0, 5000);
 // a trickle rather than a sweep; MESH_DIR unset also turns it off.
 const MESH_BUDGET = clampInt(process.env.MESH_BUDGET, 10, 0, 5000);
 const MESH_DIR = process.env.MESH_DIR || "";
+// V8 heap cap for the converter child. Its own caps (tools/bsp2gltf) bound a
+// hostile pack to ~80M indices + 20M vertices as plain number arrays, a few GB
+// at the extreme; the biggest real conversion peaks at ~0.8 GB RSS (see the
+// measurements in bsp2gltf.js). 4096 leaves real maps 5x headroom.
+const MESH_MEM_MB = clampInt(process.env.MESH_MEM_MB, 4096, 512, 16384);
 const BSP2GLTF = process.env.BSP2GLTF || "/opt/tools/bsp2gltf/bsp2gltf.js";
 
 function clampInt(v, dflt, lo, hi) {
@@ -423,6 +429,51 @@ function loadGeometry(mapsDir, name, outDir, mapId) {
   }
 }
 
+// Packs that could supply a map's geometry, as the loader sees them: the pool
+// index's hits plus the legacy <name>.pk3 guess, restricted to files that exist.
+// The signature (file, size, mtime of each) is what a "this map's geometry is
+// unusable" marker is valid for -- replace or fix the pack and it changes. ""
+// means no pack exists at all, which is a cheap failure (and what a freshly
+// published map looks like before its pack arrives), never marked.
+export function packSignature(mapsDir, name, outDir = null) {
+  if (!mapsDir || !name) return "";
+  const base = String(name).replace(/-reversed$/, "").toLowerCase();
+  if (!/^[a-z0-9_\-]+$/.test(base)) return "";
+  let files = [];
+  try { files = (getMapIndex(mapsDir, outDir).get(base) || []).slice(); } catch { /* index unavailable */ }
+  if (!files.includes(`${base}.pk3`)) files.push(`${base}.pk3`);
+  const parts = [];
+  for (const f of files) {
+    try {
+      const st = fs.statSync(path.join(mapsDir, f));
+      if (st.isFile()) parts.push(`${f}:${st.size}:${Math.floor(st.mtimeMs)}`);
+    } catch { /* no such pack */ }
+  }
+  return parts.join(";");
+}
+
+// `<id>.nogeom` in HEATMAP_DIR holds the packSignature of a map whose pack(s)
+// exist but whose geometry would not parse/render (or killed/hung its worker).
+// mapsWithoutImage skips the id while the signature still matches, so one hostile
+// pack is tried once, not every cycle forever. The /api/maps/:id/heatmap.png route
+// only ever serves `<numeric id>.png`, so this file is never reachable. Nothing
+// here deletes an image.
+const noGeomPath = (outDir, id) => path.join(outDir, `${id}.nogeom`);
+export function markNoGeometry(outDir, id, sig) {
+  if (!sig) return;
+  try {
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(noGeomPath(outDir, id), sig + "\n");
+  } catch (e) { log(`nogeom marker write failed for ${id} (not fatal): ${e.message}`); }
+}
+export function isMarkedNoGeometry(outDir, id, sig) {
+  if (!sig) return false;
+  try { return fs.readFileSync(noGeomPath(outDir, id), "utf8").trim() === sig; } catch { return false; }
+}
+function clearNoGeometry(outDir, id) {
+  try { fs.unlinkSync(noGeomPath(outDir, id)); } catch { /* none */ }
+}
+
 export function generateMap(mapId, name = null, { ghostDir = GHOST_DIR, outDir = HEATMAP_DIR, size = SIZE, mapsDir = MAPS_DIR } = {}) {
   const ghosts = loadGhostsForMap(mapId, ghostDir);
   const pngPath = path.join(outDir, `${mapId}.png`);
@@ -436,6 +487,9 @@ export function generateMap(mapId, name = null, { ghostDir = GHOST_DIR, outDir =
   const built = ghosts.length ? buildHeatmap(ghosts, { size }) : null;
   const geomOnly = built ? null : loadGeometry(mapsDir, name, outDir, mapId);
   if (!built && !geomOnly) {
+    // null with a pack on disk = the pack is the problem; remember it so the
+    // image-less sweep does not pick this map again every cycle.
+    markNoGeometry(outDir, mapId, packSignature(mapsDir, name, outDir));
     for (const p of [pngPath, metaPath]) try { fs.unlinkSync(p); } catch {}
     return null;
   }
@@ -503,7 +557,59 @@ export function generateMap(mapId, name = null, { ghostDir = GHOST_DIR, outDir =
   // PNG mid-regeneration.
   writeAtomic(pngPath, png);
   writeAtomic(metaPath, Buffer.from(JSON.stringify(meta)));
+  if (mapBase) clearNoGeometry(outDir, mapId);
   return meta;
+}
+
+// generateMap in a worker thread, so a hostile pack that exhausts memory or
+// spins in parseBsp/renderMapBase costs one map, not the sidecar (an OOM or a
+// hang cannot be caught by runOnce's try/catch, and a container restart just
+// retried the same newest-first map forever). The worker is this module
+// (entry guard at the bottom), with a V8 heap cap and a wall-clock timeout.
+// An OOM, timeout or crash marks the map (packSignature) and resolves null; an
+// ordinary exception rejects as before. Measured: the 20 largest BSPs in the
+// 4,257-pack pool all render in 0.1-0.5 s (1.4 s cold) and still pass with a
+// 64 MB heap (32 MB fails 2 of 20), so 512 MB is 8x headroom and 60 s is ~40x.
+// Typed-array memory (canvas, buffers) is outside the V8 heap cap; bsp.js's own
+// caps bound that.
+const GEN_MEM_MB = clampInt(process.env.HEATMAP_WORKER_MEM_MB, 512, 128, 16384);
+const GEN_TIMEOUT_MS = clampInt(process.env.HEATMAP_WORKER_TIMEOUT_MS, 60000, 1000, 3600000);
+export function generateMapIsolated(mapId, name = null, opts = {}, { memMb = GEN_MEM_MB, timeoutMs = GEN_TIMEOUT_MS } = {}) {
+  const o = { ghostDir: GHOST_DIR, outDir: HEATMAP_DIR, size: SIZE, mapsDir: MAPS_DIR, ...opts };
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const worker = new Worker(fileURLToPath(import.meta.url), {
+      workerData: { heatmapJob: { mapId, name, opts: o } },
+      resourceLimits: { maxOldGenerationSizeMb: memMb, maxYoungGenerationSizeMb: 64 },
+      stdout: false, stderr: false,
+    });
+    const finish = (fn, v) => { if (done) return; done = true; clearTimeout(timer); fn(v); };
+    const poison = (why) => {
+      log(`map ${mapId} (${name}): ${why} -- marking its pack as unusable until it changes`);
+      markNoGeometry(o.outDir, mapId, packSignature(o.mapsDir, name, o.outDir));
+      finish(resolve, null);
+    };
+    const timer = setTimeout(() => { worker.terminate(); poison(`worker timed out after ${timeoutMs}ms`); }, timeoutMs);
+    worker.once("message", (m) => {
+      if (m && m.error) finish(reject, new Error(m.error));
+      else finish(resolve, m ? m.meta : null);
+    });
+    worker.once("error", (e) => {
+      if (e && e.code === "ERR_WORKER_OUT_OF_MEMORY") poison(`worker out of memory (${memMb} MB heap)`);
+      else finish(reject, e);
+    });
+    worker.once("exit", (code) => { if (!done) poison(`worker exited with code ${code}`); });
+  });
+}
+
+// Worker entry: this module is its own worker script.
+if (!isMainThread && workerData && workerData.heatmapJob) {
+  const { mapId, name, opts } = workerData.heatmapJob;
+  try {
+    parentPort.postMessage({ meta: generateMap(mapId, name, opts) });
+  } catch (e) {
+    parentPort.postMessage({ error: e.stack || e.message });
+  }
 }
 
 function writeAtomic(dest, buf) {
@@ -584,17 +690,21 @@ async function mapsToRegenerate(client, { all = false, windowSecs = ACTIVE_WINDO
 }
 
 // Maps with no rendered image, newest first, at most `limit`.
-async function mapsWithoutImage(client, limit) {
+// Skips a map whose pack is known-bad (see markNoGeometry) while that pack is
+// unchanged; a map with no pack at all is still returned (cheap, and its pack
+// may arrive later).
+export async function mapsWithoutImage(client, limit, { heatmapDir = HEATMAP_DIR, mapsDir = MAPS_DIR } = {}) {
   if (limit <= 0) return [];
   const r = await client.query(
-    `SELECT m.id FROM map m
+    `SELECT m.id, m.name FROM map m
       WHERE NOT EXISTS (SELECT 1 FROM map_block b WHERE b.map_id = m.id)
       ORDER BY m.id DESC`
   );
   const out = [];
   for (const row of r.rows) {
     const id = Number(row.id);
-    if (fs.existsSync(path.join(HEATMAP_DIR, `${id}.png`))) continue;
+    if (fs.existsSync(path.join(heatmapDir, `${id}.png`))) continue;
+    if (mapsDir && row.name && isMarkedNoGeometry(heatmapDir, id, packSignature(mapsDir, row.name, heatmapDir))) continue;
     out.push(id);
     if (out.length >= limit) break;
   }
@@ -634,7 +744,7 @@ function ensureMeshes() {
   try {
     fs.mkdirSync(MESH_DIR, { recursive: true });
     out = spawnSync(process.execPath,
-                    [BSP2GLTF, "--dir", MAPS_DIR, MESH_DIR, "--limit", String(MESH_BUDGET)],
+                    ["--max-old-space-size=" + MESH_MEM_MB, BSP2GLTF, "--dir", MAPS_DIR, MESH_DIR, "--limit", String(MESH_BUDGET)],
                     { encoding: "utf8", timeout: 20 * 60 * 1000, maxBuffer: 32 * 1024 * 1024 });
   } catch (e) {
     log(`mesh conversion failed to start: ${e.message}`);
@@ -669,7 +779,8 @@ async function runOnce({ all = false, only = null } = {}) {
     let ok = 0, empty = 0;
     for (const id of ids) {
       try {
-        const meta = generateMap(id, await mapName(client, id));
+        const name = await mapName(client, id);
+        const meta = MAPS_DIR ? await generateMapIsolated(id, name) : generateMap(id, name);
         if (meta) {
           ok++;
           log(`map ${id} (${meta.name || "?"}): ${meta.players} players, ${meta.points} pts -> ${meta.width}x${meta.height}`);
@@ -739,7 +850,7 @@ async function runLoop() {
 }
 
 // CLI. Importing this module (tests, server.js) runs nothing.
-const invokedDirectly = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const invokedDirectly = isMainThread && process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (invokedDirectly) {
   const args = process.argv.slice(2);
   if (args.includes("--reindex")) {

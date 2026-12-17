@@ -74,7 +74,12 @@ export function extractBsp(pk3Path, mapName) {
 //
 // Both derive from the same inflated buffer on purpose: inflating the pool twice
 // costs ~10 minutes of pure I/O for no benefit.
-export function extractMapEntities(pk3Path) {
+//
+// opts.deadlineMs is a wall-clock budget for the WHOLE pack's parseSlick calls
+// (a hostile pack can hold many bsps); past it each remaining map reads as
+// slick:null with `slickLimit` set to why, so the caller can log it.
+export function extractMapEntities(pk3Path, opts = {}) {
+  const deadlineAt = opts.deadlineMs > 0 ? Date.now() + opts.deadlineMs : 0;
   let buf;
   try {
     buf = fs.readFileSync(pk3Path);
@@ -114,10 +119,12 @@ export function extractMapEntities(pk3Path) {
           bsp = null;
         }
       }
+      const so = { deadlineAt };
       out.push({
         name: m[1],
         entities: bsp ? parseEntities(bsp) : "",
-        slick: bsp ? parseSlick(bsp) : null,
+        slick: bsp ? parseSlick(bsp, so) : null,
+        slickLimit: so.exceeded || null,
       });
     }
     p += 46 + nameLen + extraLen + commentLen;
@@ -157,6 +164,7 @@ export function parseBsp(buf) {
   for (let i = 0; i < nElems; i++) elem[i] = buf.readInt32LE(le.offset + i * 4);
 
   const tris = [], kinds = [];
+  let elemsUsed = 0;
   for (let f = 0; f < nFaces; f++) {
     const o = lf.offset + f * F_STRIDE;
     const type = buf.readInt32LE(o + 8);
@@ -167,17 +175,22 @@ export function parseBsp(buf) {
     // A face pointing outside the elems lump would index the typed array out
     // of range (yielding NaN vertices, drawn as garbage) — skip it instead.
     if (firstElem < 0 || nElem < 0 || firstElem + nElem > nElems) continue;
+    // Many faces may name the same elems range; bound the total consumed.
+    elemsUsed += nElem;
+    if (elemsUsed > MAX_ELEMS_USED) return null;
     for (let m = 0; m + 2 < nElem; m += 3) {
       const a = firstVert + elem[firstElem + m];
       const b = firstVert + elem[firstElem + m + 1];
       const c = firstVert + elem[firstElem + m + 2];
       if (a < 0 || b < 0 || c < 0 || a >= nVerts || b >= nVerts || c >= nVerts) continue;
+      if (a === b && b === c) continue; // a point: draws nothing meaningful
       // per-triangle up-component classifies floor vs wall vs slope
       const ux = vx[b] - vx[a], uy = vy[b] - vy[a], uz = vz[b] - vz[a];
       const wx = vx[c] - vx[a], wy = vy[c] - vy[a], wz = vz[c] - vz[a];
       const nz = ux * wy - uy * wx;
       const nlen = Math.hypot(uy * wz - uz * wy, uz * wx - ux * wz, nz) || 1;
       const up = Math.abs(nz / nlen);
+      if (tris.length >= MAX_TRIS) return null;
       tris.push([a, b, c]);
       kinds.push(up > 0.4 ? "floor" : up < 0.35 ? "wall" : "slope");
     }
@@ -215,9 +228,16 @@ function ring(rgba, S, cx, cy, rad, th, r, g, b, a = 255) {
     if (d >= rad - th && d <= rad + th) blend(rgba, S, cx + x, cy + y, r, g, b, a);
   }
 }
-function line(rgba, S, x0, y0, x1, y1, r, g, b, a) {
+// `budget` ({ left }) is the shared pixel budget of one renderMapBase call; a
+// primitive that would overrun it draws nothing and returns false.
+function line(rgba, S, x0, y0, x1, y1, r, g, b, a, budget) {
   x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1);
   const dx = Math.abs(x1 - x0), dy = Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+  if (budget) {
+    const steps = Math.max(dx, dy) + 1;
+    if (!(steps <= budget.left)) { budget.left = -1; return false; } // also NaN/Infinity
+    budget.left -= steps;
+  }
   let e = dx - dy;
   for (;;) {
     blend(rgba, S, x0, y0, r, g, b, a);
@@ -226,12 +246,20 @@ function line(rgba, S, x0, y0, x1, y1, r, g, b, a) {
     if (e2 > -dy) { e -= dy; x0 += sx; }
     if (e2 < dx) { e += dx; y0 += sy; }
   }
+  return true;
 }
-function fillTriZ(rgba, S, zbuf, ax, ay, bx, by, cx, cy, z, r, g, b, a) {
+function fillTriZ(rgba, S, zbuf, ax, ay, bx, by, cx, cy, z, r, g, b, a, budget) {
   const x0 = Math.max(0, Math.floor(Math.min(ax, bx, cx))), x1 = Math.min(S - 1, Math.ceil(Math.max(ax, bx, cx)));
   const y0 = Math.max(0, Math.floor(Math.min(ay, by, cy))), y1 = Math.min(S - 1, Math.ceil(Math.max(ay, by, cy)));
   const d = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
-  if (Math.abs(d) < 1e-6) return;
+  if (Math.abs(d) < 1e-6) return true;
+  if (budget) {
+    const area = (x1 - x0 + 1) * (y1 - y0 + 1);
+    if (area > 0) {
+      if (area > budget.left) { budget.left = -1; return false; }
+      budget.left -= area;
+    }
+  }
   for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
     const w0 = ((bx - x) * (cy - y) - (cx - x) * (by - y)) / d;
     const w1 = ((cx - x) * (ay - y) - (ax - x) * (cy - y)) / d;
@@ -241,6 +269,7 @@ function fillTriZ(rgba, S, zbuf, ax, ay, bx, by, cx, cy, z, r, g, b, a) {
     zbuf[i] = z;
     blend(rgba, S, x, y, r, g, b, a);
   }
+  return true;
 }
 
 // World -> pixel projection into the fit rectangle {ox,oy,fw,fh} centred in the
@@ -265,8 +294,11 @@ export function drawGrid(rgba, S, step = 50) {
 // Blueprint map base: faint dark-panel floor (height-shaded, z-buffered so upper
 // platforms read on top) + crisp thin cyan wall strokes. Draws into `rgba`
 // (assumed already background-filled), aligned to the heatmap's bounds + fit.
+// Drawing stops (no throw) once MAX_FILL_FACTOR * S*S pixels have been scanned;
+// returns false when that budget was hit, true otherwise.
 export function renderMapBase(rgba, S, bounds, fit, geom) {
   const { vx, vy, vz, tris, kinds } = geom;
+  const budget = { left: MAX_FILL_FACTOR * S * S };
   const P = makeProject(bounds, fit);
   const zbuf = new Float32Array(S * S).fill(-1e9);
   let minZ = Infinity, maxZ = -Infinity;
@@ -284,16 +316,17 @@ export function renderMapBase(rgba, S, bounds, fit, geom) {
     const r = T.panel[0] + (T.panel2[0] - T.panel[0]) * h;
     const g = T.panel[1] + (T.panel2[1] - T.panel[1]) * h;
     const bl = T.panel[2] + (T.panel2[2] - T.panel[2]) * h;
-    fillTriZ(rgba, S, zbuf, ax, ay, bx, by, cx, cy, z, r | 0, g | 0, bl | 0, 235);
+    if (!fillTriZ(rgba, S, zbuf, ax, ay, bx, by, cx, cy, z, r | 0, g | 0, bl | 0, 235, budget)) return false;
   }
   for (let i = 0; i < tris.length; i++) {
     if (kinds[i] !== "wall") continue;
     const [a, b, c] = tris[i];
     const [ax, ay] = P(vx[a], vy[a]), [bx, by] = P(vx[b], vy[b]), [cx, cy] = P(vx[c], vy[c]);
-    line(rgba, S, ax, ay, bx, by, T.cyan[0], T.cyan[1], T.cyan[2], 150);
-    line(rgba, S, bx, by, cx, cy, T.cyan[0], T.cyan[1], T.cyan[2], 150);
-    line(rgba, S, cx, cy, ax, ay, T.cyan[0], T.cyan[1], T.cyan[2], 150);
+    if (!line(rgba, S, ax, ay, bx, by, T.cyan[0], T.cyan[1], T.cyan[2], 150, budget)) return false;
+    if (!line(rgba, S, bx, by, cx, cy, T.cyan[0], T.cyan[1], T.cyan[2], 150, budget)) return false;
+    if (!line(rgba, S, cx, cy, ax, ay, T.cyan[0], T.cyan[1], T.cyan[2], 150, budget)) return false;
   }
+  return true;
 }
 
 // A real map is tens of MB at most. Without a cap a few-KB deflate stream of zeros
@@ -303,7 +336,30 @@ const MAX_BSP_BYTES = 256 * 1024 * 1024;
 // brush, so an uncapped count in a hostile file is a CPU hang.
 const MAX_BRUSH_SIDES = 512;
 // ...and a ceiling on total clip work so many mid-sized brushes cannot add up.
+// Counted in real point-plane evaluations (numSides^2 for the loop itself plus
+// every clipped winding's vertex count). Real pool max ~30M => ~6x headroom.
 const MAX_CLIP_WORK = 200_000_000;
+// Pass 2 of parseSlick rasterises every walkable surface over its bbox cells, so
+// N brushes that all reuse the same 4 sides cost N x 4 x 36,864 point-in-polygon
+// tests while looking nearly free to the clip cap above. Real pool maxima (per
+// pk3, summed over its maps): 171,554 surfaces, 2.34M bbox cells, 19.3M
+// point-in-polygon edge steps, 1.96M distinct (cell,height) levels. Each cap
+// below is >= 5x that; over any of them parseSlick returns null.
+const MAX_SLICK_SURFACES = 1_000_000;       // 5.8x
+const MAX_RASTER_CELLS = 30_000_000;        // 12.8x
+const MAX_RASTER_WORK = 200_000_000;        // 10.4x (cells x winding length)
+const MAX_SLICK_LEVELS = 10_000_000;        // 5.1x (a Map also dies at 2^24)
+// Wall-clock for one pk3's worth of parseSlick calls (see extractMapEntities
+// opts.deadlineMs). Slowest real pack (4,257 measured) needs 2.3 s.
+export const SLICK_DEADLINE_MS = 30_000;
+// parseBsp: faces may name any elems range, so many faces sharing one range
+// multiply triangles. Real pool maxima: 560,236 triangles, 1,680,708 elems
+// consumed. >= 7x each; over either, parseBsp returns null.
+const MAX_TRIS = 4_000_000;
+const MAX_ELEMS_USED = 12_000_000;
+// renderMapBase fill budget, in multiples of S*S pixels (bbox pixels scanned by
+// fillTriZ + Bresenham steps). Real pool max is 154 x S*S; 1000 is 6.5x that.
+const MAX_FILL_FACTOR = 1000;
 
 // --- markers: start / finish / checkpoints ----------------------------------
 // tiny 3x5 pixel font for marker labels (S, F, and digits).
@@ -502,7 +558,19 @@ function windingArea(pts) {
 // Deliberately NOT filtered for "unreasonably large" sides: an earlier cut
 // dropped sides over ~1e7 sq units to suppress skybox shells, which zeroed
 // snapslick and worstslick, whose slick floor is legitimately one huge sheet.
-export function parseSlick(buf) {
+//
+// Likewise windings still touching the +-WINDING_HUGE scratch extent (a brush
+// missing a clip plane) are kept: 38 real maps have them (cos1_beta7b, line*,
+// grid2, ...) and dropping them changes their measured cells/slickCells, so the
+// scratch extent is NOT used as a filter. Hostile ones cost only resolution,
+// and the raster/surface/level caps and the deadline bound the work.
+//
+// `opts` is optional: { deadlineAt (epoch ms) | deadlineMs } returns null once
+// past it. On any resource cap or the deadline, null is returned and
+// opts.exceeded names the limit.
+export function parseSlick(buf, opts = {}) {
+  const deadlineAt = opts.deadlineAt || (opts.deadlineMs > 0 ? Date.now() + opts.deadlineMs : 0);
+  const bail = (why) => { opts.exceeded = why; return null; };
   if (!buf || buf.length < 8 + 18 * 8) return null;
   const magic = buf.toString("latin1", 0, 4);
   if (magic !== "IBSP" && magic !== "FBSP" && magic !== "RBSP") return null;
@@ -542,6 +610,7 @@ export function parseSlick(buf) {
   let clipWork = 0;
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (let b = 0; b < nBr; b++) {
+    if (deadlineAt && (b & 255) === 0 && Date.now() > deadlineAt) return bail("deadline");
     const o = lBr.offset + b * 12;
     const firstSide = buf.readInt32LE(o);
     const numSides = buf.readInt32LE(o + 4);
@@ -584,8 +653,9 @@ export function parseSlick(buf) {
       if (!pl || pl.skip || pl.n[2] < WALKABLE_Z) continue; // walkable, real ground only
       let w = baseWinding(pl.n, pl.d);
       for (let t = 0; t < numSides && w; t++) {
-        if (t !== s && planes[t]) w = clipWinding(w, planes[t].n, planes[t].d);
+        if (t !== s && planes[t]) { clipWork += w.length; w = clipWinding(w, planes[t].n, planes[t].d); }
       }
+      if (clipWork > MAX_CLIP_WORK) break; // hostile file: stop, keep what we have
       if (!w) continue;
       if (!(windingArea(w) > 0)) continue;
       let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
@@ -597,6 +667,7 @@ export function parseSlick(buf) {
         if (p[1] > by1) by1 = p[1];
       }
       if (!isFinite(bx0)) continue;
+      if (surfaces.length >= MAX_SLICK_SURFACES) return bail("surfaces");
       surfaces.push({ w, n: pl.n, d: pl.d, slick: pl.slick, bx0, by0, bx1, by1 });
       if (bx0 < minX) minX = bx0;
       if (by0 < minY) minY = by0;
@@ -617,14 +688,23 @@ export function parseSlick(buf) {
   const cw = (maxX - minX) / N, ch = (maxY - minY) / N;
   const levels = new Map(); // cell*Z_SPAN + quantized height -> is slick
   const Z_SPAN = 1 << 17;   // covers the ±65536 q3map2 world bound
+  let rasterCells = 0, rasterWork = 0, si = 0;
   for (const s of surfaces) {
+    if (deadlineAt && (++si & 63) === 0 && Date.now() > deadlineAt) return bail("deadline");
     if (s.n[2] === 0) continue;
     // Only the cells this surface's bbox touches, clamped to the grid.
     const c0 = Math.max(0, Math.floor((s.bx0 - minX) / cw));
     const c1 = Math.min(N - 1, Math.floor((s.bx1 - minX) / cw));
     const r0 = Math.max(0, Math.floor((s.by0 - minY) / ch));
     const r1 = Math.min(N - 1, Math.floor((s.by1 - minY) / ch));
+    if (r1 >= r0 && c1 >= c0) {
+      const bc = (r1 - r0 + 1) * (c1 - c0 + 1);
+      rasterCells += bc;
+      rasterWork += bc * s.w.length;
+      if (rasterCells > MAX_RASTER_CELLS || rasterWork > MAX_RASTER_WORK) return bail("raster");
+    }
     for (let r = r0; r <= r1; r++) {
+      if (deadlineAt && (r & 15) === 0 && Date.now() > deadlineAt) return bail("deadline");
       const y = minY + (r + 0.5) * ch;
       for (let c = c0; c <= c1; c++) {
         const x = minX + (c + 0.5) * cw;
@@ -638,6 +718,7 @@ export function parseSlick(buf) {
         if (s.slick) levels.set(key, true);
         else if (!levels.has(key)) levels.set(key, false);
       }
+      if (levels.size > MAX_SLICK_LEVELS) return bail("levels");
     }
   }
   let cells = 0, slickCells = 0;

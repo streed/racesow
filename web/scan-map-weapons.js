@@ -21,7 +21,7 @@
 // with an external maps/<name>.ent file is scanned from the bsp, not the .ent.
 import fs from "node:fs";
 import path from "node:path";
-import { extractMapEntities } from "./bsp.js";
+import { extractMapEntities, SLICK_DEADLINE_MS } from "./bsp.js";
 import { openDatabase } from "./db.js";
 import { ALL_CODES, isStrafe, isSlick, codesFromEntities } from "./weapons.js";
 
@@ -45,7 +45,9 @@ async function main() {
   let packs = 0, corruptBsp = 0;
   for (const f of pk3s) {
     packs++;
-    for (const { name, entities, slick } of extractMapEntities(path.join(MAPS_DIR, f))) {
+    // Per-pack wall-clock budget: a hostile pack must not stall the whole scan.
+    for (const { name, entities, slick, slickLimit } of extractMapEntities(path.join(MAPS_DIR, f), { deadlineMs: SLICK_DEADLINE_MS })) {
+      if (slickLimit) console.warn(`  ${f}: ${name} hit the slick scan limit (${slickLimit}); recording no slick`);
       if (!entities) corruptBsp++;
       const key = name.toLowerCase();
       const prev = byMap.get(key);

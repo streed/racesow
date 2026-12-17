@@ -47,9 +47,9 @@ class PermanentError extends Error {}
 async function loadState() {
   try {
     const s = JSON.parse(await readFile(CFG.statePath, "utf8"));
-    return { racelogOffset: s.racelogOffset || 0, racelogInode: s.racelogInode || null, topscores: s.topscores || {} };
+    return { racelogOffset: s.racelogOffset || 0, racelogInode: s.racelogInode || null, racelogDiscard: !!s.racelogDiscard, topscores: s.topscores || {} };
   } catch {
-    return { racelogOffset: 0, racelogInode: null, topscores: {} };
+    return { racelogOffset: 0, racelogInode: null, racelogDiscard: false, topscores: {} };
   }
 }
 async function saveState(state) {
@@ -115,7 +115,11 @@ export function parseEventLine(line) {
   return { map, record: { name, login: f[3], time, checkpoints } };
 }
 
-async function pumpRacelog(state) {
+// A real event line is a few hundred bytes (map + login + checkpoints + name).
+// Anything this long without a newline is garbage; it is dropped, not buffered.
+const MAX_LINE = 64 * 1024;
+
+export async function pumpRacelog(state) {
   let st;
   try {
     st = await stat(CFG.racelogFile);
@@ -126,9 +130,11 @@ async function pumpRacelog(state) {
   if (state.racelogInode != null && st.ino !== state.racelogInode) {
     log("racelog inode changed (rotated/replaced); reading from start");
     state.racelogOffset = 0;
+    state.racelogDiscard = false;
   } else if (st.size < state.racelogOffset) {
     log("racelog shrank (truncated); reading from start");
     state.racelogOffset = 0;
+    state.racelogDiscard = false;
   }
   state.racelogInode = st.ino;
   if (st.size === state.racelogOffset) {
@@ -153,14 +159,46 @@ async function pumpRacelog(state) {
   // Consume only complete lines; a partially-written tail waits for next tick.
   // All offset math is in BYTES (find the last newline in the Buffer) so
   // invalid UTF-8 in a player name can't drift the offset.
+  //
+  // Overlong-line guard: a line with no newline within MAX_LINE bytes is not
+  // buffered forever (previously a >8MB newline-less run re-read the same
+  // window every tick and wedged the feed). We drop it, remember we are
+  // mid-line (racelogDiscard), and skip up to the next newline.
+  let skip = 0;
+  if (state.racelogDiscard) {
+    const nl = buf.indexOf(0x0a);
+    if (nl < 0) {
+      state.racelogOffset += buf.length; // still inside the overlong line
+      await saveState(state);
+      return;
+    }
+    skip = nl + 1;
+    state.racelogDiscard = false;
+    buf = buf.subarray(skip);
+  }
   const lastNl = buf.lastIndexOf(0x0a);
-  if (lastNl < 0) return;
+  if (lastNl < 0) {
+    if (buf.length >= MAX_LINE) {
+      log(`racelog line exceeds ${MAX_LINE} bytes without a newline; discarding up to the next newline`);
+      state.racelogOffset += skip + buf.length;
+      state.racelogDiscard = true;
+      await saveState(state);
+    } else if (skip) {
+      state.racelogOffset += skip;
+      await saveState(state);
+    }
+    return;
+  }
   const consumed = lastNl + 1;
   const text = buf.subarray(0, consumed).toString("utf8");
 
   const byMap = new Map();
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
+    if (line.length > MAX_LINE) {
+      log("skipping overlong event line:", line.length, "chars");
+      continue;
+    }
     const ev = parseEventLine(line);
     if (!ev) {
       log("skipping unparseable event line:", JSON.stringify(line.slice(0, 200)));
@@ -174,7 +212,7 @@ async function pumpRacelog(state) {
   // leaves the offset put, so we re-send next tick (idempotent). 4xx chunks are
   // dropped inside postRecords so they can't wedge the offset forever.
   for (const [map, records] of byMap) await postRecords(map, records, "racelog");
-  state.racelogOffset += consumed;
+  state.racelogOffset += skip + consumed;
   await saveState(state);
 }
 

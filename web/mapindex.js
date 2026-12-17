@@ -24,6 +24,7 @@ const CD_SIG = 0x02014b50; // central directory file header
 const EOCD_SIG = 0x06054b50; // end of central directory
 const EOCD_MIN = 22; // EOCD with no archive comment
 const MAX_COMMENT = 65535; // zip comment length is a uint16
+const MAX_CD_BYTES = 16 * 1024 * 1024; // central directory we will read (real max is far below)
 
 // Read ONLY the central directory of a pk3 and return the lowercased basenames of
 // its maps/<name>.bsp entries. Partial reads (tail to find the EOCD, then the CD
@@ -46,8 +47,12 @@ export function listBspNames(pk3Path) {
     }
     if (eocd < 0) return [];
     const cdCount = tail.readUInt16LE(eocd + 10);
+    const cdSize = tail.readUInt32LE(eocd + 12);
     const cdOff = tail.readUInt32LE(eocd + 16);
     if (cdOff >= size) return []; // corrupt directory pointer
+    // cdSize is attacker-controlled and bounds the allocation below: refuse an
+    // implausible one rather than allocating up to the file size.
+    if (cdSize > MAX_CD_BYTES || cdOff + cdSize > size) return [];
     // The CD is often already inside the tail we read; otherwise read from its
     // start to EOF. We deliberately size that read by the file span, NOT by the
     // EOCD's cdSize field: an under-reported cdSize would truncate the buffer and
@@ -59,7 +64,7 @@ export function listBspNames(pk3Path) {
     if (cdOff >= tailStart) {
       cd = tail; cdBase = tailStart;
     } else {
-      const cdLen = size - cdOff;
+      const cdLen = Math.min(size - cdOff, MAX_CD_BYTES);
       cd = Buffer.alloc(cdLen); cdBase = cdOff;
       fs.readSync(fd, cd, 0, cdLen, cdOff);
     }

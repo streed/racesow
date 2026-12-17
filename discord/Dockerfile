@@ -13,4 +13,10 @@ COPY announcer.js ./
 
 ENV STATE_PATH=/state/announcer.json
 
+# Non-root: the only write path is the state file. Pre-create /state owned by
+# node so a FRESH named volume inherits that ownership (an existing root-owned
+# volume must be chowned once; see deploy notes).
+RUN mkdir -p /state && chown node:node /state
+USER node
+
 CMD ["node", "announcer.js"]

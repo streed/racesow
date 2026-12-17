@@ -26,6 +26,7 @@
 
 import fs from "node:fs";
 import zlib from "node:zlib";
+import { isSafeMapName } from "./mapname.js";
 
 // Time sanity floor/ceiling, matching web/server.js MIN_TIME_MS / MAX_TIME_MS so
 // a parsed demo can never assert a time the ingest would reject anyway.
@@ -159,6 +160,17 @@ export function demoRelPath(map, name, timeMs, ext = ".wdz20") {
   return `${map}/${map}_${cleanDemoName(name)}_${msToDemoTime(timeMs)}${ext}`;
 }
 
+// Mirror of validDemoPath in web/server.js (the web answers 400 to anything
+// else): <seg>/<seg>.<ext>, <=256 chars, segments [A-Za-z0-9_.-]+, no "..".
+const DEMO_SEG = /^[A-Za-z0-9_.-]+$/;
+function validDemoPath(p) {
+  if (typeof p !== "string" || p.length === 0 || p.length > 256) return false;
+  if (p.includes("..") || p.includes("\\") || p.startsWith("/")) return false;
+  if (!DEMO_EXT_RE.test(p)) return false;
+  const parts = p.split("/");
+  return parts.length === 2 && parts.every((s) => DEMO_SEG.test(s));
+}
+
 // Fallback map extraction: the worldmodel configstring `cs 30 "maps/<map>.bsp"`.
 export function mapFromConfigstrings(head) {
   const m = /\bcs\s+\d+\s+"maps\/([A-Za-z0-9_.-]+)\.bsp"/i.exec(head.toString("latin1"));
@@ -176,6 +188,10 @@ export async function parseDemoMeta(path) {
 
   const map = (meta.mapname || mapFromConfigstrings(head) || "").trim().toLowerCase();
   if (!map) throw new Error("no map name in demo");
+  // Same rule the web applies (web/mapname.js). A name it would refuse can never
+  // be accepted, so reject the file here instead of letting the watcher retry it
+  // every tick.
+  if (!isSafeMapName(map)) throw new Error(`unacceptable map name ${JSON.stringify(map.slice(0, 80))}`);
 
   const name = (meta.matchname || "").trim();
   if (!name) throw new Error("no runner name (matchname) in demo");
@@ -184,6 +200,9 @@ export async function parseDemoMeta(path) {
   if (timeMs === null) throw new Error(`no finish time (matchscore=${JSON.stringify(meta.matchscore)})`);
   if (timeMs < MIN_TIME_MS || timeMs > MAX_TIME_MS)
     throw new Error(`finish time ${timeMs}ms out of range`);
+
+  const relPath = demoRelPath(map, name, timeMs, (DEMO_EXT_RE.exec(path) || [".wdz20"])[0].toLowerCase());
+  if (!validDemoPath(relPath)) throw new Error("derived demo path is not servable");
 
   return {
     map,
@@ -195,7 +214,7 @@ export async function parseDemoMeta(path) {
     // have — what the ingest stores and the file is promoted to. The extension
     // comes from the file in hand so a Warfork .wfdz22 keeps its own, rather
     // than being promoted to a .wdz20 name nothing will serve.
-    relPath: demoRelPath(map, name, timeMs, (DEMO_EXT_RE.exec(path) || [".wdz20"])[0].toLowerCase()),
+    relPath,
   };
 }
 
@@ -240,7 +259,13 @@ async function ingestDemo(file) {
       body: JSON.stringify(body),
     });
     if (res.ok) line("STATUS", "ok");
-    else {
+    else if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+      // The web refused this very request; resending the same file cannot change
+      // the answer, so tell the watcher to quarantine it rather than retry.
+      line("STATUS", "reject");
+      line("REASON", `ingest refused the demo (HTTP ${res.status})`);
+      line("HTTP", res.status);
+    } else {
       line("STATUS", "error");
       line("HTTP", res.status);
     }

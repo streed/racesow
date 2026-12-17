@@ -7,4 +7,9 @@ WORKDIR /app
 COPY package.json collector.js ./
 
 ENV NODE_ENV=production
+# Non-root: the only write path is the state file (STATE_PATH, default
+# /state/collector.json). Pre-create /state owned by node so a fresh named
+# volume mounted there inherits that ownership.
+RUN mkdir -p /state && chown node:node /state
+USER node
 CMD ["node", "collector.js"]

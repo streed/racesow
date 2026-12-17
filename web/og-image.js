@@ -22,9 +22,12 @@ const H = 630;
 // light stroke so it stays legible on the dark card, mirroring the CSS glow.
 const WC = ["#1a1a1a", "#ff3d3d", "#4dff5a", "#ffe23d", "#4d74ff", "#35e0ff", "#ff5ce0", "#ffffff", "#ff9a3d", "#9099ad"];
 
-const escXml = (s) =>
+export const escXml = (s) =>
   String(s == null ? "" : s)
-    .replace(/[\u0000-\u001f\u007f]/g, "")
+    // C0/DEL (tab, CR and LF included, as before), U+FFFE/U+FFFF, and lone
+    // surrogates: none are legal XML 1.0 characters and any one makes the SVG
+    // parse throw. A well-formed surrogate PAIR (an astral char) survives.
+    .replace(/[\u0000-\u001f\u007f\ufffe\uffff]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "")
     .replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 // "^1No^7va" -> SVG tspans in Warsow colours.

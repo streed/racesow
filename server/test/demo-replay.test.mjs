@@ -25,6 +25,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   replayDemo,
+  decodeDemo,
   strafeQuality,
   strafeQualityBasisPoints,
   idealGain,
@@ -249,4 +250,12 @@ test("replayDemo: recovers the run and its metric from a real server autorecord"
 
   // Dated from the demo's own clock: 2025-12-27, not import day.
   assert.equal(new Date(best.finishedAt * 1000).toISOString().slice(0, 10), "2025-12-27");
+});
+
+test("decodeDemo: a gzip bomb is refused instead of inflated into memory", async () => {
+  const zlib = await import("node:zlib");
+  // 300 MiB of zeros gzips to ~300 KB; the cap is 256 MiB.
+  const bomb = zlib.gzipSync(Buffer.alloc(300 * 1024 * 1024), { level: 9 });
+  assert.ok(bomb.length < 4 * 1024 * 1024);
+  assert.throws(() => decodeDemo(bomb), /inflates past/);
 });

@@ -42,11 +42,11 @@
  * of silently stitching two different archives together.
  */
 import { createReadStream } from "node:fs";
-import { readdir, stat, readFile, writeFile, rename, unlink, open } from "node:fs/promises";
+import { readdir, stat, realpath, readFile, writeFile, rename, unlink, open } from "node:fs/promises";
 import path from "node:path";
 import zlib from "node:zlib";
 import crypto from "node:crypto";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
 // Bumped when the on-disk index shape or the archive layout changes, so a
@@ -211,7 +211,7 @@ function endRecords(count, cdSize, cdOffset) {
 //
 // `entries` are index records ({name, size, mtimeMs, crc}); `extra` entries may
 // instead carry their bytes inline as `data` (the README).
-export function buildLayout(entries, { dir = "", extra = [] } = {}) {
+export function buildLayout(entries, { dir = "", extra = [], resolve = null } = {}) {
   const files = [...extra, ...entries].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const segments = [];
   const central = [];
@@ -228,7 +228,7 @@ export function buildLayout(entries, { dir = "", extra = [] } = {}) {
     push({ len: lh.length, buf: lh });
     if (e.size > 0) {
       if (e.data) push({ len: e.size, buf: e.data });
-      else push({ len: e.size, file: path.join(dir, e.name), name: e.name });
+      else push({ len: e.size, file: resolve?.(e.name) ?? path.join(dir, e.name), name: e.name });
     }
     central.push(centralHeader(e, localOffset));
   }
@@ -341,6 +341,9 @@ export function readmeText(layout0) {
 // A pack filename is NOT the map name: `0000_drace1_semibeta.pk3` can carry a
 // map called something else entirely, and one pack often carries several. That
 // mapping is exactly what a per-map download link needs.
+// Largest central directory pk3MapNames/listBspNames will read (16 MiB).
+export const MAX_CD_BYTES = 16 * 1024 * 1024;
+
 export async function pk3MapNames(file) {
   let fh;
   try {
@@ -364,7 +367,10 @@ export async function pk3MapNames(file) {
     // A pk3 big enough to need zip64 does not exist in the pool; treat the
     // sentinel as "cannot read" rather than misparsing it.
     if (cdOff === ZIP64_SENTINEL_32 || cdSize === ZIP64_SENTINEL_32) return [];
-    if (cdOff + cdSize > size) return [];
+    // The directory is read whole into memory in the web process, and cdSize is
+    // attacker-controlled (up to the fetch cap), so bound it. Real packs: see
+    // MAX_CD_BYTES.
+    if (cdSize > MAX_CD_BYTES || cdOff >= size || cdOff + cdSize > size) return [];
     const cd = Buffer.alloc(cdSize);
     await fh.read(cd, 0, cdSize, cdOff);
     const maps = [];
@@ -450,6 +456,13 @@ export function createMapPack({
   // that just makes every download slower. Refused requests get a 503 +
   // Retry-After rather than a stall.
   maxStreams = parseInt(process.env.MAPPACK_MAX_STREAMS || "", 10) || 4,
+  // Per client IP, so one address opening every slot and reading nothing cannot
+  // starve everyone else out of the global cap.
+  maxStreamsPerIp = parseInt(process.env.MAPPACK_MAX_STREAMS_PER_IP || "", 10) || 2,
+  // A stream that moves no bytes to the client for this long is destroyed and
+  // its slot freed. Measured per write that the client's socket accepted, so a
+  // slow-but-moving client is left alone.
+  idleTimeoutMs = parseInt(process.env.MAPPACK_IDLE_TIMEOUT_MS || "", 10) || 60_000,
   downloadName = "racesow-maps.zip",
   log = console,
 } = {}) {
@@ -460,6 +473,8 @@ export function createMapPack({
   let timer = null;
   let stopped = false;
   let streams = 0;
+  const realPaths = new Map(); // pack name -> realpath checked to lie inside the dir
+  const perIp = new Map(); // client ip -> streams in flight
 
   const lockPath = `${indexPath}.lock`;
   // Short retry used when another replica holds the indexing lock, so the
@@ -476,7 +491,7 @@ export function createMapPack({
   };
 
   const install = (entries) => {
-    const base = buildLayout(entries, { dir });
+    const base = buildLayout(entries, { dir, resolve: (n) => realPaths.get(n) });
     const readme = Buffer.from(readmeText(base), "utf8");
     layout = buildLayout(entries, {
       dir,
@@ -523,10 +538,27 @@ export function createMapPack({
     const wanted = names.filter((n) => PACK_NAME_RE.test(n)).sort();
     const entries = [];
     const todo = [];
+    // A pack that is a symlink is followed only while it stays inside the
+    // (resolved) map dir; one pointing elsewhere would publish an arbitrary
+    // file's bytes in the public archive. Everything below opens the resolved
+    // path, so a link swapped in after this check is not followed.
+    let realDir;
+    try {
+      realDir = await realpath(dir);
+    } catch {
+      return null;
+    }
+    const nextReal = new Map();
     for (const name of wanted) {
       let st;
       try {
-        st = await stat(path.join(dir, name));
+        const real = await realpath(path.join(realDir, name));
+        if (!real.startsWith(realDir + path.sep)) {
+          log.warn?.(`map pack: skipping ${name} (resolves outside ${realDir})`);
+          continue;
+        }
+        st = await stat(real);
+        nextReal.set(name, real);
       } catch {
         continue; // vanished mid-scan
       }
@@ -542,11 +574,13 @@ export function createMapPack({
         // is cheap — re-CRCing 13 GB to get it would not be. Copied rather than
         // mutated: `prev` belongs to the `known` list the change check below
         // compares against, and editing it in place would hide the change.
-        entries.push(Array.isArray(prev.maps) ? prev : { ...prev, maps: await pk3MapNames(path.join(dir, name)) });
+        entries.push(Array.isArray(prev.maps) ? prev : { ...prev, maps: await pk3MapNames(nextReal.get(name)) });
       } else {
         todo.push({ name, size: st.size, mtimeMs: st.mtimeMs });
       }
     }
+    realPaths.clear();
+    for (const [n, r] of nextReal) realPaths.set(n, r);
     return { entries, todo };
   }
 
@@ -558,8 +592,8 @@ export function createMapPack({
     for (const e of todo) {
       if (stopped) return null;
       try {
-        e.crc = await crc32File(path.join(dir, e.name));
-        e.maps = await pk3MapNames(path.join(dir, e.name));
+        e.crc = await crc32File(realPaths.get(e.name) ?? path.join(dir, e.name));
+        e.maps = await pk3MapNames(realPaths.get(e.name) ?? path.join(dir, e.name));
         entries.push(e);
       } catch (err) {
         log.warn?.(`map pack: skipping ${e.name}: ${err.message}`);
@@ -682,7 +716,7 @@ export function createMapPack({
         .json({ error: layout ? "no pack installed for that map" : "the map pack is still being indexed" });
     }
     res.sendFile(
-      path.join(dir, hit.filename),
+      realPaths.get(hit.filename) ?? path.join(dir, hit.filename),
       {
         // A pack is immutable content under a stable name; a day of browser
         // caching saves re-downloading it when someone revisits the map page.
@@ -763,25 +797,47 @@ export function createMapPack({
     res.status(partial ? 206 : 200);
     if (req.method === "HEAD") return res.end();
 
-    if (streams >= maxStreams) {
+    const ip = String(req.ip || req.socket?.remoteAddress || "unknown");
+    if (streams >= maxStreams || (perIp.get(ip) || 0) >= maxStreamsPerIp) {
       res.removeHeader("Content-Length");
       res.removeHeader("Content-Range");
       res.set("Retry-After", "120");
       return res.status(503).json({ error: "too many map-pack downloads in flight, try again shortly" });
     }
     streams++;
+    perIp.set(ip, (perIp.get(ip) || 0) + 1);
+    // Progress watchdog. pipeline() only hands the next chunk to `res` once the
+    // previous write drained, so a chunk arriving here means the client took
+    // bytes; a client that stops reading stops the chunks and the timer fires.
+    const ac = new AbortController();
+    let idle;
+    const arm = () => {
+      clearTimeout(idle);
+      idle = setTimeout(() => ac.abort(), idleTimeoutMs);
+    };
+    const watch = new Transform({
+      transform(chunk, _enc, cb) {
+        arm();
+        cb(null, chunk);
+      },
+    });
+    arm();
     try {
-      await pipeline(Readable.from(readRange(snapshot, start, end)), res);
+      await pipeline(Readable.from(readRange(snapshot, start, end)), watch, res, { signal: ac.signal });
     } catch (e) {
       // A client that closes the tab mid-download is the common case, not an
       // incident — only surface something that is not a hangup.
       const code = e?.code ?? "";
-      if (!["ERR_STREAM_PREMATURE_CLOSE", "EPIPE", "ECONNRESET", "ERR_STREAM_DESTROYED"].includes(code)) {
+      if (!["ERR_STREAM_PREMATURE_CLOSE", "EPIPE", "ECONNRESET", "ERR_STREAM_DESTROYED", "ABORT_ERR"].includes(code)) {
         log.error?.(`map pack stream failed: ${e?.message ?? e}`);
       }
       res.destroy();
     } finally {
+      clearTimeout(idle);
       streams--;
+      const left = (perIp.get(ip) || 1) - 1;
+      if (left > 0) perIp.set(ip, left);
+      else perIp.delete(ip);
     }
   }
 

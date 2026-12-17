@@ -29,6 +29,23 @@ const zlib = require("node:zlib");
 // A .pk3 map pack often bundles several maps (e.g. run1-5k.pk3 holds run1k..
 // run5k), so we must extract each .bsp, not just the first — otherwise the
 // other maps in the pack get no mesh.
+//
+// Caps (a hostile pack is untrusted input; a 10 KB pk3 used to drive this to
+// 1.9 GB and a crash, a 328-byte one to 200,000 canvas-sized triangles).
+// Measured over all 4,257 real packs (4,789 BSPs): largest inflated .bsp 90.4 MB,
+// 85,663 faces, 616,912 source verts, 813,507 elems, 8,373 verts / 48,942 elems
+// on one face, 31x31 patch grid, 2.84M output verts, 13.2M output indices.
+// Each cap below is 5-11x that, so no real map is touched, but the worst a
+// hostile one can cost is bounded.
+const MAX_INFLATED = 256 * 1024 * 1024; // per member (real max 90.4 MB; same as web/bsp.js extractBsp)
+const MAX_PACK_INFLATED = 512 * 1024 * 1024; // per pack, summed over its .bsp members
+const MAX_FACES = 1000000; // real max 85,663
+const MAX_FACE_VERTS = 65536; // real max 8,373
+const MAX_FACE_ELEMS = 262144; // real max 48,942
+const MAX_PATCH_DIM = 64; // control grid side, real max 31
+const MAX_OUT_VERTS = 20000000; // real max 2.84M
+const MAX_OUT_INDICES = 80000000; // real max 13.2M
+
 function readAllZipMembers(buf, wantExt) {
   let i = buf.length - 22;
   for (; i >= 0; i--) if (buf.readUInt32LE(i) === 0x06054b50) break; // EOCD
@@ -36,6 +53,7 @@ function readAllZipMembers(buf, wantExt) {
   const cdOff = buf.readUInt32LE(i + 16);
   const cdCount = buf.readUInt16LE(i + 10);
   const out = [];
+  let total = 0;
   let p = cdOff;
   for (let n = 0; n < cdCount; n++) {
     if (buf.readUInt32LE(p) !== 0x02014b50) break; // central dir header
@@ -52,7 +70,11 @@ function readAllZipMembers(buf, wantExt) {
       const le = buf.readUInt16LE(lho + 28);
       const start = lho + 30 + ln + le;
       const raw = buf.subarray(start, start + csize);
-      out.push({ name, data: comp === 0 ? raw : zlib.inflateRawSync(raw) });
+      // maxOutputLength: a few KB of deflate can claim gigabytes.
+      const data = comp === 0 ? raw : zlib.inflateRawSync(raw, { maxOutputLength: MAX_INFLATED });
+      total += data.length;
+      if (data.length > MAX_INFLATED || total > MAX_PACK_INFLATED) throw new Error(`pack inflates past ${MAX_PACK_INFLATED} bytes`);
+      out.push({ name, data });
     }
   }
   return out;
@@ -139,6 +161,12 @@ function parseBsp(data) {
   };
 
   const faceCount = Math.floor(Lf.len / fmt.faceStride);
+  if (faceCount > MAX_FACES) throw new Error(`BSP has ${faceCount} faces (cap ${MAX_FACES})`);
+  // positions/indices are flat number arrays, so their length is the budget.
+  const checkOut = () => {
+    if (positions.length / 3 > MAX_OUT_VERTS) throw new Error(`BSP emits more than ${MAX_OUT_VERTS} vertices`);
+    if (indices.length > MAX_OUT_INDICES) throw new Error(`BSP emits more than ${MAX_OUT_INDICES} indices`);
+  };
   for (let f = 0; f < faceCount; f++) {
     const o = Lf.off + f * fmt.faceStride;
     const shadernum = data.readInt32LE(o + 0);
@@ -152,6 +180,9 @@ function parseBsp(data) {
 
     if (facetype === 1 || facetype === 3) {
       // Planar / trisurf: triangle list via elems into the vertex range.
+      if (numverts > MAX_FACE_VERTS || numelems > MAX_FACE_ELEMS) {
+        throw new Error(`face ${f} has ${numverts} verts / ${numelems} elems (caps ${MAX_FACE_VERTS}/${MAX_FACE_ELEMS})`);
+      }
       const baseVert = positions.length / 3;
       for (let v = 0; v < numverts; v++) emit(vpos(firstvert + v));
       for (let e = 0; e < numelems; e++) indices.push(baseVert + elem(firstelem + e));
@@ -160,6 +191,7 @@ function parseBsp(data) {
       // Bezier patch: numverts control points in a cpW x cpH grid.
       const cpW = data.readInt32LE(o + fmt.patchCpOff);
       const cpH = data.readInt32LE(o + fmt.patchCpOff + 4);
+      if (cpW > MAX_PATCH_DIM || cpH > MAX_PATCH_DIM) throw new Error(`face ${f} patch grid ${cpW}x${cpH} (cap ${MAX_PATCH_DIM})`);
       if (cpW >= 3 && cpH >= 3 && cpW * cpH === numverts) {
         tessellatePatch(cpW, cpH, (i) => vpos(firstvert + i), emit, indices);
         stats.patch++;
@@ -169,6 +201,14 @@ function parseBsp(data) {
     } else {
       stats.skipped++; // flare/foliage/bad — not world geometry
     }
+    checkOut();
+  }
+
+  // An element pointing past the emitted vertices makes an invalid .glb (the
+  // 328-byte PoC pack: 200,000 triangles over 0 vertices).
+  const nOut = positions.length / 3;
+  for (let i = 0; i < indices.length; i++) {
+    if (!(indices[i] < nOut)) throw new Error(`element index ${indices[i]} outside ${nOut} emitted vertices`);
   }
 
   return { key, magic, version, vtxCount, faceCount, positions, indices, stats };
@@ -296,6 +336,26 @@ function convertOne(inputPath, outPath) {
 // .bsp basename (e.g. maps/run2k.bsp -> run2k.glb), NOT the pack filename.
 const mapNameFromBsp = (bspPath) => path.basename(bspPath).replace(/\.bsp$/i, "").toLowerCase();
 
+// Failure markers for --dir mode. A pack that cannot be converted used to be
+// re-read, re-inflated and re-parsed every cycle forever (the heatmap sidecar
+// runs this every hour). A failure now leaves `.<key>.failed` in outDir holding
+// the pack's "size mtimeMs"; the pack is skipped while that still matches, so
+// replacing/fixing it retries on its own. A leading-dot file is not served by
+// express.static (dotfiles: "ignore"), and --force ignores markers.
+// key = the map name when one .bsp failed, the pack filename when the pack as
+// a whole did (unreadable zip / no .bsp).
+const packSig = (st) => `${st.size} ${Math.floor(st.mtimeMs)}`;
+const failedPath = (outDir, key) => path.join(outDir, `.${key.replace(/[\\/]/g, "_")}.failed`);
+function knownBad(outDir, key, sig) {
+  try { return fs.readFileSync(failedPath(outDir, key), "utf8").trim() === sig; } catch { return false; }
+}
+function markBad(outDir, key, sig) {
+  try { fs.writeFileSync(failedPath(outDir, key), sig + "\n"); } catch { /* best effort */ }
+}
+function clearBad(outDir, key) {
+  try { fs.unlinkSync(failedPath(outDir, key)); } catch { /* none */ }
+}
+
 function main() {
   const argv = process.argv.slice(2);
   if (argv[0] === "--dir") {
@@ -306,29 +366,35 @@ function main() {
     if (!dir || !outDir) { console.error("usage: --dir <mapsDir> <outDir> [--limit N] [--force]"); process.exit(2); }
     fs.mkdirSync(outDir, { recursive: true });
     const files = fs.readdirSync(dir).filter((f) => f.toLowerCase().endsWith(".pk3"));
-    let ok = 0, fail = 0, skip = 0;
+    let ok = 0, fail = 0, skip = 0, known = 0;
     for (const f of files) {
       if (ok >= limit) break;
+      let sig;
+      try { sig = packSig(fs.statSync(path.join(dir, f))); } catch { sig = ""; }
+      if (!force && sig && knownBad(outDir, f, sig)) { known++; continue; }
       let members;
       try { members = readAllZipMembers(fs.readFileSync(path.join(dir, f)), ".bsp"); }
-      catch (e) { fail++; console.log(`ERR ${f}: ${e.message}`); continue; }
-      if (!members.length) { fail++; console.log(`ERR ${f}: no .bsp inside`); continue; }
+      catch (e) { fail++; console.log(`ERR ${f}: ${e.message}`); if (sig) markBad(outDir, f, sig); continue; }
+      if (!members.length) { fail++; console.log(`ERR ${f}: no .bsp inside`); if (sig) markBad(outDir, f, sig); continue; }
       for (const m of members) {
         if (ok >= limit) break;
         const name = mapNameFromBsp(m.name);
         const outPath = path.join(outDir, name + ".glb");
         if (!force && fs.existsSync(outPath)) { skip++; continue; }
+        if (!force && sig && knownBad(outDir, name, sig)) { known++; continue; }
         try {
           const r = convertData(m.data, outPath);
           ok++;
+          clearBad(outDir, name);
           console.log(`OK  ${name} (${f}): ${r.tris} tris, ${(r.outBytes / 1024).toFixed(0)}KB (patches:${r.stats.patch})`);
         } catch (e) {
           fail++;
           console.log(`ERR ${name} (${f}): ${e.message}`);
+          if (sig) markBad(outDir, name, sig);
         }
       }
     }
-    console.log(`\n${ok} converted, ${skip} already present, ${fail} failed — across ${files.length} .pk3`);
+    console.log(`\n${ok} converted, ${skip} already present, ${known} known-bad skipped, ${fail} failed — across ${files.length} .pk3`);
     return;
   }
 

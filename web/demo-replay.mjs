@@ -341,8 +341,18 @@ function readDeltaEntity(m, from, number, bits) {
 // --- container walk ---------------------------------------------------------
 // A .wdz20 is N concatenated gzip members (the engine flushes each demo write as
 // its own member); gunzipSync consumes them all in one pass.
+// The output is capped (same ceiling as extractBsp in bsp.js): an uploaded demo
+// is untrusted and a few MB of gzip can otherwise inflate to many GB.
+const MAX_DEMO_BYTES = 256 * 1024 * 1024;
 function gunzipAll(buf) {
-  if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) return zlib.gunzipSync(buf);
+  if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+    try {
+      return zlib.gunzipSync(buf, { maxOutputLength: MAX_DEMO_BYTES });
+    } catch (e) {
+      if (e && e.code === "ERR_BUFFER_TOO_LARGE") throw new Error(`demo inflates past ${MAX_DEMO_BYTES} bytes`);
+      throw e;
+    }
+  }
   return buf;                                  // already-raw stream (tests)
 }
 

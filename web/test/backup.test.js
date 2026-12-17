@@ -58,6 +58,10 @@ const SECRETS = {
   // rather than its own column, which is exactly why it is easy to miss: a
   // wholesale dump of the decision table would publish it.
   monthlyForcedBy: "admin_forced_the_cup_sentinel",
+  // A `blocked` Monthly Cup row has tournament_id NULL (so the draft filter lets
+  // it through) but names the colliding tournaments in detail.blockedBy.
+  blockedDraftName: "BLOCKEDBY_draft_name_sentinel",
+  blockedDraftSlug: "blockedby-draft-slug-sentinel",
 };
 const PUBLIC = {
   map: "backuptest_map",
@@ -161,6 +165,22 @@ async function seed(pool) {
      VALUES ('monthly-cup', '2026-08', 'forced', ${trn}, $1::jsonb, $2)`,
     [JSON.stringify({ reason: "forced by an operator", forcedBy: SECRETS.monthlyForcedBy }), now]
   );
+  // A blocked decision naming one draft and one published tournament, in the
+  // shape db.js writes (id/slug/name/status/startsAt/endsAt).
+  await pool.query(
+    `INSERT INTO tournament_auto_period (series_key, period, decision, tournament_id, detail, decided_at)
+     VALUES ('monthly-cup', '2026-09', 'blocked', NULL, $1::jsonb, $2)`,
+    [
+      JSON.stringify({
+        reason: "the calendar slot is taken",
+        blockedBy: [
+          { id: 9001, slug: SECRETS.blockedDraftSlug, name: SECRETS.blockedDraftName, status: "draft", startsAt: now, endsAt: now + 1 },
+          { id: 9002, slug: "backuptest-cup", name: PUBLIC.tournament, status: "published", startsAt: now, endsAt: now + 1 },
+        ],
+      }),
+      now,
+    ]
+  );
 }
 
 // Run backup.sh against `dbUrl`, unzip into `dir`, return { sql, files, meta }.
@@ -220,6 +240,8 @@ test("backup keeps race records and drops every secret", { skip: !TOOLS && "pg_d
   for (const [label, value] of Object.entries(SECRETS)) {
     assert.ok(!sql.includes(value), `secret ${label} must not appear in the backup`);
   }
+  // The blocked row survives, with its non-draft blocker kept.
+  assert.match(sql, /\bblocked\b[^\n]*backuptest-cup/, "blocked decision keeps its published blocker");
   // The private / moderation tables are not even defined in the dump.
   for (const tbl of [
     "admin_user",

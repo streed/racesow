@@ -235,13 +235,16 @@ pg_dump "$DATABASE_URL" \
 #     why a month did or did not run, so a restore that dropped it would land
 #     with editions present and no decisions and re-decide months that already
 #     ran. Only `detail.forcedBy` is operator data — an admin username recorded
-#     when somebody overrode the skip rule — so it is stripped with `-` and
-#     everything else survives intact.
+#     when somebody overrode the skip rule — so it is stripped with `-`. A
+#     `blocked` row also names the colliding tournaments in detail.blockedBy
+#     (id/slug/name/status/window) and its tournament_id is NULL, so the draft
+#     filter below passes it: draft entries are dropped from that array too.
+#     Everything else survives intact.
 {
   printf '\n-- Sanitized Monthly Cup decisions (forcing admin username stripped).\n'
   printf 'COPY public.tournament_auto_period (series_key, period, decision, tournament_id, detail, decided_at) FROM stdin;\n'
   psql "$DATABASE_URL" -q -v ON_ERROR_STOP=1 \
-    -c "\\copy (SELECT series_key, period, decision, tournament_id, detail - 'forcedBy', decided_at FROM public.tournament_auto_period WHERE tournament_id IS NULL OR tournament_id IN (SELECT id FROM public.tournament WHERE status <> 'draft') ORDER BY series_key, period) TO STDOUT"
+    -c "\\copy (SELECT series_key, period, decision, tournament_id, CASE WHEN jsonb_typeof(detail->'blockedBy') = 'array' THEN jsonb_set(detail - 'forcedBy', '{blockedBy}', COALESCE((SELECT jsonb_agg(b) FROM jsonb_array_elements(detail->'blockedBy') b WHERE b->>'status' <> 'draft'), '[]'::jsonb)) ELSE detail - 'forcedBy' END, decided_at FROM public.tournament_auto_period WHERE tournament_id IS NULL OR tournament_id IN (SELECT id FROM public.tournament WHERE status <> 'draft') ORDER BY series_key, period) TO STDOUT"
   printf '\\.\n'
 } >> "$SQL"
 
