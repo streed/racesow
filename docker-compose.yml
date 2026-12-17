@@ -124,7 +124,7 @@ services:
       - "127.0.0.1:8080:8080"
     environment:
       PORT: "8080"
-      DATABASE_URL: "postgres://racesow:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/racesow"
+      DATABASE_URL: "${WEB_DATABASE_URL:-postgres://racesow:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/racesow}"
       # Response cache (web/cache.js). Empty/unset disables caching gracefully.
       REDIS_URL: "redis://redis:6379"
       # Canonical public origin for server-rendered share URLs + OG cards. Set
@@ -209,7 +209,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: "postgres://racesow:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/racesow"
+      DATABASE_URL: "${BACKUP_DATABASE_URL:-postgres://racesow:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/racesow}"
       OUT_DIR: /backups
       BACKUP_INTERVAL_SECONDS: "604800"   # weekly
       BACKUP_KEEP: "8"                     # ~2 months of dated archives
@@ -236,7 +236,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: "postgres://racesow:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/racesow"
+      DATABASE_URL: "${HEATMAPS_DATABASE_URL:-postgres://racesow:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/racesow}"
       # Reads the per-(map,player) ghost trajectories the web/game write here …
       GHOST_DIR: "/data/ghosts"
       # … and writes <mapId>.png + <mapId>.json here, both under the shared ./data
@@ -316,7 +316,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: "postgres://racesow:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/racesow"
+      DATABASE_URL: "${MAPGEN_DATABASE_URL:-postgres://racesow:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/racesow}"
       # Optional here (":-", not ":?"): compose interpolates every service even
       # when its profile is off, so a required variable would break every
       # compose command on a box that never runs this. worker.py refuses to
@@ -324,8 +324,25 @@ services:
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       MAPGEN_DIR: "/data/mapgen"
       MAPGEN_STORE: "/srv/store"
+    # Least privilege (audit I-7). The image runs as uid 10001 (tools/mapgen/
+    # Dockerfile); it writes only /tmp (q3map2 work dir), MAPGEN_DIR and the
+    # store. Before the first start of this image the operator must make
+    # ./data/mapgen and the store writable by 10001, e.g.
+    #   sudo mkdir -p data/mapgen && sudo chown -R 10001:10001 data/mapgen
+    #   sudo chgrp 10001 server/maps && sudo chmod g+ws server/maps
+    # (./data/mapgen was created root-owned by the old root worker).
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 2g
+    pids_limit: 256
     volumes:
-      - ./data:/data
+      # Only its own working dir: the rest of ./data (the public DB dump,
+      # ghosts, heatmaps) is not the worker's to touch.
+      - ./data/mapgen:/data/mapgen
       # The map store the game servers read (MAP_STORE_DIR in server/.env,
       # ./maps by default). Only the box that owns the store runs this worker.
       - ${MAP_STORE_DIR_FROM_ROOT:-./server/maps}:/srv/store
@@ -370,7 +387,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: "postgres://racesow:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/racesow"
+      DATABASE_URL: "${SEED_DATABASE_URL:-postgres://racesow:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/racesow}"
       TOPSCORES_DIR: /topscores/race
     volumes:
       - ./server/topscores:/topscores

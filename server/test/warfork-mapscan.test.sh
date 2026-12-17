@@ -40,6 +40,7 @@ sandbox() {
     cat > "${box}/wf_server.x86_64" <<EOS
 #!/bin/sh
 printf '%s\n' "\$@" > "${box}/launch-args.txt"
+env | grep 'MIRROR_' > "${box}/launch-env.txt" || true
 exit 0
 EOS
     chmod +x "${box}/wf_server.x86_64"
@@ -181,5 +182,52 @@ grep -q '>> map scan: 2 pack(s), 2 from cache, 0 read' "${BOX7}/entrypoint.log" 
 # And the listing itself must never ask for the size: that is the stat.
 grep -q "printf '%f" "$(dirname "$0")/../mapscan-lib.sh" || \
     fail "the pool listing must ask find for names and paths only"
+
+# --- Case 8: a poisoned cache never reaches env.cfg --------------------------
+# A cache hit is copied verbatim from a writable file; the allow-list must run
+# on the final output so `x";quit;"` cannot reach `set g_maplist "..."`.
+BOX8="$(sandbox poisoned)"
+mkdir -p "${BOX8}/maps_extra"
+: > "${BOX8}/maps_extra/.racesow-map-store"
+mkpak "${BOX8}/maps_extra/pool.pk3" alpha bravo charlie
+run_entrypoint "${BOX8}"
+printf '1\tpool.pk3\talpha x";quit;" ev;il $(id) ..x -bad bravo charlie\n' > "$(cachefile "${BOX8}")"
+rm -f "${BOX8}/launch-args.txt"
+run_entrypoint "${BOX8}"
+grep -q '>> map scan: 1 pack(s), 1 from cache, 0 read' "${BOX8}/entrypoint.log" || fail "poisoned-cache case did not hit the cache"
+CFG8="${BOX8}/racesow/configs/server/env.cfg"
+grep -q 'quit' "${CFG8}" && fail "a poisoned cache line reached env.cfg"
+grep -qx 'set g_maplist "alpha bravo charlie"' "${CFG8}" || { grep g_maplist "${CFG8}" >&2; fail "only vetted maps may be listed"; }
+grep -qx 'set sv_defaultmap "bravo"' "${CFG8}" || fail "sv_defaultmap must be the second vetted map"
+
+# --- Case 9: cfg-bound scalars and the mesh ladder refuse to start -----------
+refuses() {   # refuses <name> <log pattern> VAR=value...
+    n="$1"; pat="$2"; shift 2
+    b="$(sandbox "$n")"
+    env -i PATH="${PATH}" HOME="${HOME}" WF_DIR="${b}" CRASHGUARD_SH="${HERE}/../crashguard.sh" \
+        MAPS_EXTRA="${b}/maps_extra" MAPS_FALLBACK="${b}/maps_fallback" "$@" \
+        timeout 6 bash "${ENTRYPOINT}" > "${b}/entrypoint.log" 2>&1 || true
+    [ -f "${b}/launch-args.txt" ] && fail "case ${n}: launched but must refuse"
+    grep -q "${pat}" "${b}/entrypoint.log" || { cat "${b}/entrypoint.log" >&2; fail "case ${n}: expected '${pat}'"; }
+}
+SEED="$(printf 'a1%.0s' $(seq 1 32))"; PUB="$(printf 'b2%.0s' $(seq 1 32))"
+refuses sc-maxclients 'SV_MAXCLIENTS must be' SV_MAXCLIENTS='16";quit;"'
+refuses sc-gametype 'G_GAMETYPE may only contain' G_GAMETYPE='hrace";quit;"'
+refuses sc-demoext 'DEMO_EXT may only contain' DEMO_EXT='.x";quit;"'
+refuses sc-hopgame 'HOP_GAME may only contain' HOP_GAME='warfork";quit;"'
+refuses sc-version 'VERSION_NAME contains a double quote' VERSION_NAME='wf "x'
+refuses legacy-nosecret 'MIRROR_ACCEPT_LEGACY=1 with an empty MIRROR_SECRET' \
+    MIRROR_TAG=A MIRROR_PEERS=p:1 MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="B=${PUB}" MIRROR_ACCEPT_LEGACY=1
+refuses pk-63hex 'MIRROR_PEER_KEYS entry is malformed' MIRROR_TAG=A MIRROR_PEERS=p:1 MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="B=${PUB%?}"
+refuses pk-noeq 'MIRROR_PEER_KEYS entry is malformed' MIRROR_TAG=A MIRROR_PEERS=p:1 MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="B${PUB}"
+refuses pk-trailing 'MIRROR_PEER_KEYS ends with a comma' MIRROR_TAG=A MIRROR_PEERS=p:1 MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="B=${PUB},"
+refuses pk-own-only 'no entry for any node other than this one' MIRROR_TAG=A MIRROR_PEERS=p:1 MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="A=${PUB}"
+refuses insecure-2 'MIRROR_INSECURE_LAN must be 0 or 1' MIRROR_INSECURE_LAN=2
+
+BOX9="$(sandbox mesh-ok)"
+run_entrypoint "${BOX9}" MIRROR_TAG=A MIRROR_PEERS=p:1 MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="B=${PUB}, C=${PUB}" MIRROR_INSECURE_LAN=1
+grep -q '^RS_MIRROR_INSECURE_LAN=1$' "${BOX9}/launch-env.txt" || fail "RS_MIRROR_INSECURE_LAN must reach the engine environment"
+grep -q "^RS_MIRROR_SIGN_KEY=${SEED}\$" "${BOX9}/launch-env.txt" || fail "valid keys must start and reach the engine"
+grep -qi 'insecure' "${BOX9}/racesow/configs/server/env.cfg" && fail "the insecure flag must not be written to env.cfg"
 
 echo "OK: warfork map pool + scan contract tests passed"

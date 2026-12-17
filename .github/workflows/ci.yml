@@ -11,6 +11,10 @@ on:
   push:
   pull_request:
 
+# Least privilege: nothing here writes to the repo, PRs or checks.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -31,14 +35,14 @@ jobs:
       TEST_PG_URL: postgres://racesow:racesow@127.0.0.1:5433/racesow
       DATABASE_URL: postgres://racesow:racesow@127.0.0.1:5433/racesow
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
       - name: build deps for the e2e harnesses
         run: sudo apt-get update && sudo apt-get install -y g++ libcurl4-openssl-dev libssl-dev postgresql-client
       - name: web unit + API tests
-        run: cd web && npm install && npm test
+        run: cd web && npm ci && npm test
       - name: entrypoint contract test
         run: sh server/test/entrypoint.test.sh
       - name: warfork map pool + installed-map scan contract test

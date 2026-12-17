@@ -66,6 +66,53 @@ uploads survive the recreate.
 `admin.pub` is the bootstrap key — it is a copy of the `warsow` box-admin key, so
 prefer per-person keys for actual uploaders and keep this one only as a fallback.
 
+## Shared jail: limitations (finding I-3)
+
+Every uploader key logs in as the same `demos` user, so all uploaders share one
+`incoming/` directory. An uploader can **list, download, delete and overwrite
+other uploaders' pending files** (and fill the directory). Impact: loss or
+tampering of a demo during the pickup window, or a peek at someone's unsent
+demo. Mitigations: the watcher picks files up within a couple of minutes, and
+the model is a small set of trusted uploaders (the uploader handout says
+plainly that the dropbox is shared). Uploaders cannot forward ports, get a
+shell, or leave the chroot.
+
+Hardening in place (`sftp/hooks/10-lock-authorized-keys.sh`, mounted at
+`/etc/sftp.d/`, run by atmoz's entrypoint on **every** container start):
+
+- every key in `authorized_keys` gets the `restrict` option (no port/agent/X11
+  forwarding, no pty, no user-rc). `sshd_config` already says
+  `AllowTcpForwarding no` + `ForceCommand internal-sftp`; this is defence in depth;
+- `/home/demos/.ssh` and `authorized_keys` are made `root:root` 755/644.
+  Without this, atmoz leaves `authorized_keys` owned by `demos` (0600) inside the
+  chroot, so an uploader could overwrite it with `put` and drop `restrict` or add
+  keys that persist until the next recreate. sshd StrictModes accepts root-owned
+  files. The hook needs `+x` (it is committed executable).
+
+Verify after a recreate: `docker exec racesow-sftp ls -l /home/demos/.ssh` shows
+root-owned, and `docker exec racesow-sftp head -c 40 /home/demos/.ssh/authorized_keys`
+starts with `restrict ssh-`.
+
+Other operator notes:
+
+- `ingest-demos.sh` reaps non-demo files left in `incoming/` and caps file size
+  (`DEMO_MAX_BYTES`), so junk does not accumulate and one huge upload is rejected
+  once it is seen. The atmoz image has **no per-user quota**, though: an uploader
+  can still fill the disk between watcher passes. If that matters, put
+  `sftp-uploads/` on a size-limited filesystem (a loop-mounted ext4/xfs image, or
+  a dedicated quota-enabled volume) so a flood fails at the mount, not the box.
+- Real isolation = **one jail per uploader**. atmoz only creates users and their
+  mounts from `users.conf` and compose volumes, so per-user jails need, per
+  uploader: a `name::UID:UID:incoming` line (next free UID >= 1501), a
+  `./sftp/keys-name:/home/name/.ssh/keys:ro` mount holding only that key, and a
+  `./sftp-uploads/name/incoming:/home/name/incoming` mount (create it owned by
+  that UID). The watcher already globs `sftp-uploads/*/incoming`, so it needs no
+  change. Not done automatically: it needs a compose edit per uploader, and
+  existing uploaders use `User demos` in their ssh config, so they would break
+  until they switch to `User <name>` and a new key mapping. Migration: add the
+  new jail, move the person's key from `keys/` to `keys-<name>/`, send them the
+  new username, then delete their old `.pub` from `keys/` once they have switched.
+
 To give people **separate** jails instead of one shared account, add
 `bob::1501:1501:incoming` lines to `users.conf` and matching
 `./sftp/keys-bob:/home/bob/.ssh/keys` + `./sftp-uploads/bob:/home/bob/incoming`

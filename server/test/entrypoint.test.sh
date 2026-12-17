@@ -148,6 +148,72 @@ grep -q "${SEED}" "${BOXg}/racemod/configs/server/env.cfg" && fail "the private 
 grep -q "^MIRROR_SIGN_KEY=" "${BOXg}/launch-env.txt" && fail "unprefixed MIRROR_SIGN_KEY must not be left in the environment"
 
 
+# --- Case 5c: mesh auth ladder + cfg-bound scalars: refuse, never launch -----
+# expect_refuse <name> <log pattern> VAR=value...  (the fake server must not start)
+expect_refuse() {
+    _n="$1"; _pat="$2"; shift 2
+    _b="$(sandbox "${_n}")"
+    env -i PATH="${PATH}" HOME="${HOME}" WARSOW_DIR="${_b}" "$@" \
+        timeout 3 sh "${ENTRYPOINT}" > "${_b}/entrypoint.log" 2>&1 || true
+    [ -f "${_b}/launch-args.txt" ] && fail "case ${_n}: entrypoint launched but must refuse"
+    grep -q "${_pat}" "${_b}/entrypoint.log" || { cat "${_b}/entrypoint.log" >&2; fail "case ${_n}: expected '${_pat}' in the log"; }
+    return 0
+}
+MESH="MIRROR_TAG=EU MIRROR_PEERS=peer:44450"
+# legacy acceptance with no secret = unauthenticated source-IP trust
+expect_refuse legacy-nosecret 'MIRROR_ACCEPT_LEGACY=1 with an empty MIRROR_SECRET' \
+    ${MESH} MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="US=${PUB}" MIRROR_ACCEPT_LEGACY=1
+# malformed peer keys
+H63="$(printf 'b2%.0s' $(seq 1 31))b"
+expect_refuse pk-63hex   'MIRROR_PEER_KEYS entry is malformed' ${MESH} MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="US=${H63}"
+expect_refuse pk-nonhex  'MIRROR_PEER_KEYS entry is malformed' ${MESH} MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="US=$(printf 'zz%.0s' $(seq 1 32))"
+expect_refuse pk-noeq    'MIRROR_PEER_KEYS entry is malformed' ${MESH} MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="US${PUB}"
+expect_refuse pk-notag   'MIRROR_PEER_KEYS entry is malformed' ${MESH} MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="=${PUB}"
+expect_refuse pk-badtag  'MIRROR_PEER_KEYS entry is malformed' ${MESH} MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="U;S=${PUB}"
+expect_refuse pk-longtag 'MIRROR_PEER_KEYS entry is malformed' ${MESH} MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="abcdefghijklmnopq=${PUB}"
+expect_refuse pk-trailing 'MIRROR_PEER_KEYS ends with a comma' ${MESH} MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="US=${PUB},"
+expect_refuse pk-empty   'MIRROR_PEER_KEYS entry is malformed' ${MESH} MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="US=${PUB},,AU=${PUB}"
+expect_refuse pk-second-bad 'MIRROR_PEER_KEYS entry is malformed' ${MESH} MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="US=${PUB},AU=${H63}"
+# only our own tag listed: nobody else could be verified
+expect_refuse pk-own-only 'no entry for any node other than this one' ${MESH} MIRROR_SIGN_KEY="${SEED}" MIRROR_PEER_KEYS="EU=${PUB}"
+expect_refuse insecure-2 'MIRROR_INSECURE_LAN must be 0 or 1' ${MESH} MIRROR_INSECURE_LAN=2
+expect_refuse insecure-yes 'MIRROR_INSECURE_LAN must be 0 or 1' MIRROR_INSECURE_LAN=yes
+# cfg-bound scalars that used to be written unchecked
+expect_refuse sc-maxclients 'SV_MAXCLIENTS must be' SV_MAXCLIENTS='16"
+quit'
+expect_refuse sc-maxclients2 'SV_MAXCLIENTS must be' SV_MAXCLIENTS='16;quit'
+expect_refuse sc-public 'SV_PUBLIC must be' SV_PUBLIC='1";quit;"'
+expect_refuse sc-rotation 'MAP_ROTATION must be' MAP_ROTATION='2 x'
+expect_refuse sc-mapscan 'MAPSCAN_SECONDS must be' MAPSCAN_SECONDS='60";quit;"'
+expect_refuse sc-gametype 'G_GAMETYPE may only contain' G_GAMETYPE='hrace";quit;"'
+expect_refuse sc-hopgame 'HOP_GAME may only contain' HOP_GAME='warsow";quit;"'
+expect_refuse sc-version 'VERSION_NAME contains a double quote' VERSION_NAME='wsw 2.1"
+quit'
+expect_refuse sc-uploads 'SV_UPLOADS_BASEURL contains a double quote' SV_UPLOADS_BASEURL='http://x/"'
+
+# Valid peer keys (whitespace around entries tolerated, like the engine) start,
+# and MIRROR_INSECURE_LAN reaches the engine environment only.
+BOXv="$(sandbox pk-valid)"
+env -i PATH="${PATH}" HOME="${HOME}" WARSOW_DIR="${BOXv}" \
+    MIRROR_TAG="EU" MIRROR_PEERS="peer:44450" MIRROR_SIGN_KEY="${SEED}" \
+    MIRROR_PEER_KEYS="US=${PUB}, AU-2=${PUB} ,EU=${PUB}" \
+    timeout 5 sh "${ENTRYPOINT}" > "${BOXv}/entrypoint.log" 2>&1 || true
+[ -f "${BOXv}/launch-args.txt" ] || { cat "${BOXv}/entrypoint.log" >&2; fail "valid peer keys must start"; }
+grep -q '^RS_MIRROR_INSECURE_LAN=0$' "${BOXv}/launch-env.txt" || fail "RS_MIRROR_INSECURE_LAN must default to 0"
+BOXi="$(sandbox insecure-1)"
+env -i PATH="${PATH}" HOME="${HOME}" WARSOW_DIR="${BOXi}" \
+    MIRROR_TAG="EU" MIRROR_PEERS="peer:44450" MIRROR_INSECURE_LAN=1 \
+    timeout 5 sh "${ENTRYPOINT}" > "${BOXi}/entrypoint.log" 2>&1 || true
+[ -f "${BOXi}/launch-args.txt" ] || fail "MIRROR_INSECURE_LAN=1 must start"
+grep -q '^RS_MIRROR_INSECURE_LAN=1$' "${BOXi}/launch-env.txt" || fail "RS_MIRROR_INSECURE_LAN=1 must reach the engine environment"
+grep -q 'MIRROR_INSECURE_LAN=1' "${BOXi}/entrypoint.log" || fail "the LAN-only warning must be printed"
+grep -qi 'insecure' "${BOXi}/racemod/configs/server/env.cfg" && fail "the insecure flag must not be written to env.cfg"
+# No secret and no flag: still starts (production behaviour unchanged) but warns.
+BOXw="$(sandbox nosecret-warn)"
+run_entrypoint "${BOXw}" MIRROR_TAG="EU" MIRROR_PEERS="peer:44450"
+grep -q 'engine will refuse unauthenticated mesh traffic' "${BOXw}/entrypoint.log" || fail "an unauthenticated mesh must warn that mirroring is effectively off"
+
+
 # --- Case 6: sv_defaultmap must never be the boot map ------------------------
 # sv_defaultmap is the engine's last resort (SV_CheckDefaultMap), and the ONLY
 # moment it is read is when the boot map failed to come up. Aiming it at the
@@ -278,6 +344,28 @@ if [ -f "${TMP}/pk3/maps/alpha.bsp" ] && command -v zip >/dev/null 2>&1; then
     run_entrypoint "${BOX12}"
     [ "$(grep -A1 '^+map$' "${BOX12}/launch-args.txt" | tail -1)" = "delta" ] || \
         fail "a store-only map must be installed and bootable"
+fi
+
+# --- Case 11: a poisoned installed-map cache never reaches env.cfg -----------
+# INSTALLED_CACHE is a writable file, and a cache HIT is copied verbatim, so the
+# map-name allow-list has to run on the final output too. Each hostile word below
+# is a would-be command injection into `set g_maplist "..."` / sv_defaultmap.
+if [ -f "${TMP}/pk3/maps/alpha.bsp" ] && command -v zip >/dev/null 2>&1; then
+    BOX13="$(sandbox poisoned-cache)"
+    mkdir -p "${BOX13}/shared/racemod"
+    ( cd "${TMP}/pk3" && zip -qr "${BOX13}/shared/racemod/storepool.pk3" maps ) 2>/dev/null
+    run_entrypoint "${BOX13}"
+    printf '1\tstorepool.pk3\talpha x";quit;" ev;il $(id) ..x -bad bravo `id` charlie\n' \
+        > "${BOX13}/racemod/racelog/.installed-maps.cache"
+    rm -f "${BOX13}/launch-args.txt"
+    run_entrypoint "${BOX13}"
+    grep -q '>> map scan: 1 pack(s), 1 from cache, 0 read' "${BOX13}/entrypoint.log" || fail "poisoned-cache case did not hit the cache"
+    CFG13="${BOX13}/racemod/configs/server/env.cfg"
+    grep -q 'quit' "${CFG13}" && { cat "${CFG13}" >&2; fail "a poisoned cache line reached env.cfg"; }
+    grep -E '^set (g_maplist|sv_defaultmap) ' "${CFG13}" | grep -qE '[;$]|\.\.|"[^" ]*"[^"]*"' && \
+        fail "hostile map name in g_maplist/sv_defaultmap"
+    grep -qx 'set g_maplist "alpha bravo`id` charlie"' "${CFG13}" && fail "backtick map name must not survive"
+    grep -q '^set g_maplist "alpha' "${CFG13}" || fail "legit cached maps must still be listed"
 fi
 
 echo "OK: entrypoint contract tests passed"

@@ -110,6 +110,18 @@ relay_mirror() {
   tmp="$(mktemp -d)"
   while IFS= read -r rel; do
     [ -n "${rel}" ] || continue
+    # `rel` comes from a listing taken INSIDE the game container, so treat it as
+    # untrusted: a directory name containing a newline would otherwise surface
+    # as a line like "../x" and escape ${tmp} on the host. Accept only exactly
+    # <seg>/<file> from a safe charset, never "." / ".." segments.
+    case "${rel}" in
+      *[!A-Za-z0-9_./-]*|/*|*//*|*..*) printf 'skip unsafe demo path: %q\n' "${rel}" >&2; continue ;;
+    esac
+    case "${rel}" in
+      */*/*) printf 'skip unsafe demo path: %q\n' "${rel}" >&2; continue ;;
+      */*) ;;
+      *) printf 'skip unsafe demo path: %q\n' "${rel}" >&2; continue ;;
+    esac
     mkdir -p "${tmp}/$(dirname "${rel}")" 2>/dev/null || continue
     docker cp -q "${c}:${src}/${rel}" "${tmp}/${rel}" 2>/dev/null || continue
     docker exec "${PAK_CONTAINER}" mkdir -p "${SERVED_DIR}/$(dirname "${rel}")" 2>/dev/null || continue

@@ -60,6 +60,30 @@ if [ -z "${HOP_GAME}" ]; then
         *-ws) HOP_GAME="warsow" ;;
     esac
 fi
+
+# Scalar cvars written into env.cfg. A numeric one must BE a number (not "16\"; quit"),
+# an identifier-like one must stay inside its charset. Refuse to start rather than
+# emit a line that breaks out of its quotes (map names are vetted separately, below).
+for _cv in SV_MAXCLIENTS SV_PUBLIC MAP_ROTATION MAPSCAN_SECONDS; do
+    eval "_val=\${${_cv}:-}"
+    case "${_val}" in
+        '' | *[!0-9]*)
+            echo ">> ERROR: ${_cv} must be a non-negative integer (got '${_val}'). Refusing to start."
+            exit 1
+            ;;
+    esac
+done
+for _cv in G_GAMETYPE HOP_GAME; do
+    eval "_val=\${${_cv}:-}"
+    case "${_val}" in
+        *[!A-Za-z0-9_.-]*)
+            echo ">> ERROR: ${_cv} may only contain letters, digits, '_', '.' and '-' (got '${_val}'). Refusing to start."
+            exit 1
+            ;;
+    esac
+done
+[ -n "${G_GAMETYPE}" ] || { echo ">> ERROR: G_GAMETYPE is empty. Refusing to start."; exit 1; }
+
 EXTRA_ARGS="${EXTRA_ARGS:-}"
 
 cd "${WARSOW_DIR}"
@@ -263,6 +287,17 @@ if [ -z "${MAPLIST}" ]; then
 fi
 MAPLIST="$(echo "${MAPLIST}" | sed 's/  */ /g;s/^ //;s/ $//')"
 
+# Last gate before the list reaches `set g_maplist "..."` and sv_defaultmap: every word
+# must pass the map-name allow-list (mapscan-lib.sh mapname_filter, the same predicate
+# the scan applies). installed_maps() already vets its output, so this catches what
+# bypasses it (a mappool.txt line) and keeps the guarantee local to the cfg writer.
+_ml_before=$(echo "${MAPLIST}" | wc -w)
+MAPLIST="$(echo "${MAPLIST}" | tr ' ' '\n' | mapname_filter | tr '\n' ' ' | sed 's/ $//')"
+_ml_after=$(echo "${MAPLIST}" | wc -w)
+if [ "${_ml_before}" != "${_ml_after}" ]; then
+    echo ">> WARNING: dropped $((_ml_before - _ml_after)) map name(s) outside the map-name allow-list from the map list"
+fi
+
 # The engine executes env.cfg through a 1024-char per-command buffer
 # (MAX_STRING_CHARS): a longer `set g_maplist "..."` line gets chopped there,
 # corrupting the list and executing the tail as garbage commands. With a big
@@ -322,7 +357,7 @@ fi
 # follows runs as its own console command (a stray `quit` bootloops the server).
 # Refuse to start rather than emit a corrupt line. (';' is legal INSIDE quotes and
 # HOP_SERVERS uses it as its field separator, so it is not rejected here.)
-for _cv in SV_HOSTNAME RCON_PASSWORD INGEST_URL INGEST_TOKEN HOP_SERVERS MIRROR_TAG MIRROR_PORT MIRROR_PEERS MIRROR_SECRET; do
+for _cv in SV_HOSTNAME RCON_PASSWORD INGEST_URL INGEST_TOKEN VERSION_NAME SV_UPLOADS_BASEURL HOP_SERVERS MIRROR_TAG MIRROR_PORT MIRROR_PEERS MIRROR_SECRET; do
     eval "_val=\${${_cv}:-}"
     case "${_val}" in
         *'"'* | *'
@@ -341,6 +376,7 @@ done
 #   MIRROR_PEER_KEYS     "tag=<64 hex pubkey>,tag=<64 hex pubkey>,..." of the OTHER nodes
 #   MIRROR_ACCEPT_LEGACY / MIRROR_SEND_LEGACY = 1   rolling upgrade only (see
 #                        docs/mesh-keys-rollout.md); both off once every node signs.
+_have_sign_key=0
 if [ -n "${MIRROR_SIGN_KEY:-}" ]; then
     case "${MIRROR_SIGN_KEY}" in
         *[!0-9a-fA-F]* | '') bad=1 ;;
@@ -354,6 +390,63 @@ if [ -n "${MIRROR_SIGN_KEY:-}" ]; then
         echo ">> ERROR: MIRROR_SIGN_KEY is set but MIRROR_PEER_KEYS is empty - nobody could be verified."
         exit 1
     fi
+    # Legacy (RSM1) acceptance with no shared secret is the engine's unauthenticated
+    # source-IP trust (UDP sources are spoofable) sitting next to a signing node:
+    # a rollout flag must never open that door.
+    if [ "${MIRROR_ACCEPT_LEGACY:-0}" = 1 ] && [ -z "${MIRROR_SECRET:-}" ]; then
+        echo ">> ERROR: MIRROR_ACCEPT_LEGACY=1 with an empty MIRROR_SECRET would accept unauthenticated"
+        echo ">>        source-IP-trusted mesh traffic. Set MIRROR_SECRET or drop MIRROR_ACCEPT_LEGACY."
+        exit 1
+    fi
+    # MIRROR_PEER_KEYS: "tag=<64 hex>,tag=<64 hex>,...". The engine (g_rs_mirror.cpp
+    # loadMeshKeys) SKIPS a malformed entry with only a stderr line, which leaves a
+    # peer unverifiable (or the node with no peers at all) without any boot error.
+    # Be stricter than the engine: every entry must parse. Whitespace around an
+    # entry is tolerated (the engine splits on it too); an empty entry, a stray
+    # trailing comma, a tag outside [A-Za-z0-9_-]{1,16} or a key that is not
+    # exactly 64 hex are refused. At least one tag must differ from our own
+    # (the engine skips our own tag), or nobody could ever be verified.
+    _pkall="${MIRROR_PEER_KEYS#"${MIRROR_PEER_KEYS%%[![:space:]]*}"}"
+    _pkall="${_pkall%"${_pkall##*[![:space:]]}"}"
+    case "${_pkall}" in
+        *,)
+            echo ">> ERROR: MIRROR_PEER_KEYS ends with a comma (empty entry)."
+            exit 1
+            ;;
+    esac
+    _others=0
+    _oldifs="${IFS}"; IFS=','; set -f
+    for _pk in ${_pkall}; do
+        _pk="${_pk#"${_pk%%[![:space:]]*}"}"
+        _pk="${_pk%"${_pk##*[![:space:]]}"}"
+        _pkbad=0
+        case "${_pk}" in
+            *=*) _pkt="${_pk%%=*}"; _pkh="${_pk#*=}" ;;
+            *) _pkt=""; _pkh=""; _pkbad=1 ;;
+        esac
+        case "${_pkt}" in
+            '' | *[!A-Za-z0-9_-]*) _pkbad=1 ;;
+        esac
+        [ "${#_pkt}" -le 16 ] || _pkbad=1
+        case "${_pkh}" in
+            '' | *[!0-9a-fA-F]*) _pkbad=1 ;;
+        esac
+        [ "${#_pkh}" -eq 64 ] || _pkbad=1
+        if [ "${_pkbad}" = 1 ]; then
+            IFS="${_oldifs}"; set +f
+            echo ">> ERROR: MIRROR_PEER_KEYS entry is malformed (want tag=<64 hex>, tag of 1-16 chars"
+            echo ">>        from A-Za-z0-9_-, no empty entries): '${_pkt}'"
+            exit 1
+        fi
+        [ "${_pkt}" = "${MIRROR_TAG:-}" ] || _others=$((_others + 1))
+    done
+    IFS="${_oldifs}"; set +f
+    if [ "${_others}" -eq 0 ]; then
+        echo ">> ERROR: MIRROR_PEER_KEYS has no entry for any node other than this one"
+        echo ">>        (MIRROR_TAG='${MIRROR_TAG:-}') - nobody could be verified."
+        exit 1
+    fi
+    _have_sign_key=1
     export RS_MIRROR_SIGN_KEY="${MIRROR_SIGN_KEY}"
     export RS_MIRROR_PEER_KEYS="${MIRROR_PEER_KEYS}"
     export RS_MIRROR_ACCEPT_LEGACY="${MIRROR_ACCEPT_LEGACY:-0}"
@@ -361,6 +454,19 @@ if [ -n "${MIRROR_SIGN_KEY:-}" ]; then
     echo ">> mesh: Ed25519 per-node signing enabled (legacy accept=${RS_MIRROR_ACCEPT_LEGACY} send=${RS_MIRROR_SEND_LEGACY})"
 fi
 unset MIRROR_SIGN_KEY
+
+# Source-IP allowlist (no secret, no sign key) is spoofable, so the engine only runs it
+# when RS_MIRROR_INSECURE_LAN=1. Environment only, like the keys: never in env.cfg.
+# LAN/testing only - NEVER set it in a production compose file.
+MIRROR_INSECURE_LAN="${MIRROR_INSECURE_LAN:-0}"
+case "${MIRROR_INSECURE_LAN}" in
+    0 | 1) ;;
+    *)
+        echo ">> ERROR: MIRROR_INSECURE_LAN must be 0 or 1 (got '${MIRROR_INSECURE_LAN}')."
+        exit 1
+        ;;
+esac
+export RS_MIRROR_INSECURE_LAN="${MIRROR_INSECURE_LAN}"
 
 # Each MIRROR_* value is emitted as `set rs_mirror_X "..."` and exec'd by the
 # engine. A '"', ';' or newline in a value closes the quoted token early, so
@@ -393,14 +499,20 @@ if [ -n "${MIRROR_PEERS}" ]; then
         echo ">> ERROR: MIRROR_TAG '${MIRROR_TAG}' is too long (max 16 chars)."
         exit 1
     fi
-    # Source-IP allowlist mode (no shared secret) trusts any packet from a
-    # peer's IP; UDP sources are spoofable, so this is LAN/testing only. Warn
-    # loudly so it can't silently ship to internet-facing peers.
-    if [ -z "${MIRROR_SECRET}" ]; then
-        echo ">> WARNING: MIRROR_PEERS is set but MIRROR_SECRET is empty."
-        echo ">>          Mirroring will run in source-IP allowlist mode (no authentication)."
-        echo ">>          This is safe only on a trusted/LAN network. Set MIRROR_SECRET"
-        echo ">>          (shared across all peers) for any internet-facing deployment."
+    # Source-IP allowlist mode (no shared secret, no sign key) trusts any packet
+    # from a peer's IP; UDP sources are spoofable. The engine refuses it unless
+    # RS_MIRROR_INSECURE_LAN=1 (MIRROR_INSECURE_LAN), so say which one this is.
+    if [ -z "${MIRROR_SECRET}" ] && [ "${_have_sign_key}" != 1 ]; then
+        if [ "${MIRROR_INSECURE_LAN}" = 1 ]; then
+            echo ">> WARNING: MIRROR_PEERS is set, MIRROR_SECRET is empty and MIRROR_INSECURE_LAN=1."
+            echo ">>          Mirroring will run in source-IP allowlist mode (no authentication)."
+            echo ">>          This is safe only on a trusted/LAN network or in tests."
+        else
+            echo ">> WARNING: MIRROR_PEERS is set but MIRROR_SECRET is empty (and no MIRROR_SIGN_KEY)."
+            echo ">>          The engine will refuse unauthenticated mesh traffic, so mirroring is"
+            echo ">>          effectively OFF. Set MIRROR_SECRET (or per-node signing keys); the"
+            echo ">>          source-IP allowlist (MIRROR_INSECURE_LAN=1) is for LAN/testing only."
+        fi
     fi
 fi
 

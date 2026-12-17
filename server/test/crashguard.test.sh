@@ -227,4 +227,43 @@ EOF
     BOX=""
 fi
 
+# --- console tap: forged chat must not move the breadcrumb (I-5) -------------
+# cg_scan_line anchors to the engine's real line shape. Chat reaches the
+# console as "<name>^2: <text>" (colour turned into ESC[32m before the ": ").
+(
+    RS_CRASHGUARD_RUN="${TMP}/tap"; export RS_CRASHGUARD_RUN
+    . "${HERE}/../crashguard.sh"; CG_RUN="${RS_CRASHGUARD_RUN}"; mkdir -p "${CG_RUN}"
+    ESC="$(printf '\033')"; CR="$(printf '\r')"
+    tapfail() { echo "FAIL: tap: $*" >&2; exit 1; }
+    reset() { : > "${CG_RUN}/loading"; : > "${CG_RUN}/lasterr"; }
+    loading() { cat "${CG_RUN}/loading"; }
+
+    reset
+    cg_scan_line "SpawnServer: wamphi1"
+    [ "$(loading)" = "wamphi1" ] || tapfail "plain engine line ignored"
+    reset; cg_scan_line "SpawnServer: wamphi1${ESC}[0m"
+    [ "$(loading)" = "wamphi1" ] || tapfail "escape-terminated engine line ignored"
+    reset; cg_scan_line "SpawnServer: wamphi1${ESC}[0m${CR}"
+    [ "$(loading)" = "wamphi1" ] || tapfail "escape+CR engine line ignored"
+    reset; cg_scan_line "SpawnServer: wamphi1${CR}"
+    [ "$(loading)" = "wamphi1" ] || tapfail "CR-terminated engine line ignored"
+
+    reset; printf 'good\n' > "${CG_RUN}/loading"
+    cg_scan_line "Player: SpawnServer: evil"
+    cg_scan_line "Player${ESC}[32m: SpawnServer: evil${ESC}[0m"
+    cg_scan_line "^1x^7: SpawnServer: evil"
+    cg_scan_line "x${ESC}[31m${ESC}[37m: SpawnServer: evil"
+    cg_scan_line "SpawnServer: evil and more chat"
+    cg_scan_line "SpawnServer: evil${ESC}[32m: hi"
+    cg_scan_line "SpawnServer${ESC}[32m: evil"
+    [ "$(loading)" = "good" ] || tapfail "forged chat moved the breadcrumb to [$(loading)]"
+
+    reset
+    cg_scan_line "Mallory${ESC}[32m: ERROR: Couldn't open any socket"
+    cg_scan_line "Mallory: say ERROR: nope"
+    [ ! -s "${CG_RUN}/lasterr" ] || tapfail "forged chat set lasterr"
+    cg_scan_line "ERROR: CM_LoadMap: bad lump"
+    [ "$(cat "${CG_RUN}/lasterr")" = "CM_LoadMap: bad lump" ] || tapfail "real ERROR line ignored"
+) || exit 1
+
 echo "OK: crash guard contract tests passed"

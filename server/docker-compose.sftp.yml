@@ -12,7 +12,8 @@
 #
 # One shared `demos` jail holds EVERY uploader's public key (server/sftp/keys/*.pub);
 # the demo file itself carries the runner + time, so we don't need per-person
-# upload accounts. To switch to per-user jails, add more `user::UID:GID:incoming`
+# upload accounts. Consequence: uploaders can see/delete/overwrite each other's
+# PENDING files (see sftp/README.md, "Shared jail"). To switch to per-user jails, add more `user::UID:GID:incoming`
 # lines to users.conf and matching key/incoming mounts below.
 #
 # Setup / deploy — run from the server/ directory on the US box:
@@ -53,6 +54,9 @@ services:
       - ./sftp/users.conf:/etc/sftp/users.conf:ro
       # Every *.pub here is appended to demos' authorized_keys at container start.
       - ./sftp/keys:/home/demos/.ssh/keys:ro
+      # Runs on every start: prefixes each key with `restrict` and makes
+      # authorized_keys root-owned so uploaders cannot edit it (finding I-3).
+      - ./sftp/hooks:/etc/sftp.d:ro
       # The ISOLATED landing zone, persisted on the host for the ingestion watcher
       # to pick up (it globs sftp-uploads/*/incoming). Owned by the jail's UID
       # (1500); nothing else touches it.

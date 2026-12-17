@@ -1004,7 +1004,8 @@ class Publish(unittest.TestCase):
                           "est_usd": 0.16})
             return flat(example()), 1
 
-        def builder(spec, out_dir, q3map2=None):
+        def builder(spec, out_dir, q3map2=None, rules="strict"):
+            self.described_tiers = getattr(self, "described_tiers", []) + [rules]
             os.makedirs(out_dir, exist_ok=True)
             pk3 = os.path.join(out_dir, spec["name"] + ".pk3")
             shutil.copyfile(self.pk3, pk3)
@@ -1018,6 +1019,7 @@ class Publish(unittest.TestCase):
     def test_a_checked_map_is_published_without_a_human_step(self):
         outcome, log = self._run(self.store)
         self.assertEqual(outcome, "publishing")
+        self.assertEqual(self.described_tiers, ["strict"], "a described map stays strict")
         name = worker.unique_name("gen_first_light", "ab" * 16)
         self.assertTrue(os.path.isfile(os.path.join(self.store, name + ".pk3")))
         final = log[-1][0]
@@ -1046,12 +1048,14 @@ class Publish(unittest.TestCase):
     def _run_editor(self, spec):
         conn = _FakeConn()
         built = []
+        tiers = self.tiers = []
 
         def planner(*a, **k):
             raise AssertionError("an editor job must never call the model")
 
-        def builder(spec, out_dir, q3map2=None):
+        def builder(spec, out_dir, q3map2=None, rules="strict"):
             built.append(spec)
+            tiers.append(rules)
             os.makedirs(out_dir, exist_ok=True)
             pk3 = os.path.join(out_dir, spec["name"] + ".pk3")
             shutil.copyfile(self.pk3, pk3)
@@ -1090,6 +1094,9 @@ class Publish(unittest.TestCase):
         outcome, log, built = self._run_editor(no_runup)
         self.assertEqual(outcome, "publishing", "the editor's tier should build it")
         self.assertEqual(len(built), 1)
+        # build() must be told the same tier the spec was checked with, or its
+        # strict default refuses the course the editor was allowed to submit.
+        self.assertEqual(self.tiers, [worker.EDITOR_RULES])
         # ...and the finding is still made, as a note on the course.
         course = layout.build(dict(no_runup, name="gen_open"), rules="open")
         self.assertTrue(any("run-up" in n for n in course.notes))

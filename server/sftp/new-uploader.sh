@@ -110,8 +110,13 @@ Append to ~/.ssh/config:
 
 Everything must go inside 'incoming/' — that is the only writable directory.
 Demos are picked up automatically a couple of minutes after upload; there is
-nothing else to do. You cannot list or download other people's files, and the
-account has no shell.
+nothing else to do. The account has no shell.
+
+Note: the dropbox is SHARED. Everyone with an upload key uses the same account,
+so anyone else with a key can see (and, in principle, delete or overwrite) files
+sitting in incoming/ until they are picked up, and you can see theirs. Only put
+demos there, leave other people's files alone, and do not upload anything you
+would not want another uploader to see.
 
 On the very first connect you will be asked to trust the server. The expected
 fingerprints are:

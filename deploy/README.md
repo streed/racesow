@@ -91,6 +91,84 @@ first time you enable it, sequence it:
    `x-cf-client-verify: SUCCESS` consistently.
 5. Flip to `ssl_verify_client on;`, remove the diagnostic header, reload.
 
+### Zone-level Authenticated Origin Pulls (hardening, audit I-4)
+
+The shared Cloudflare CA above is the **global** one: Cloudflare presents it for
+every zone it hosts, so any Cloudflare customer who points their own zone at
+this origin IP also passes the mTLS gate (and the CF-only firewall). The fix is
+a **zone-level** origin-pull certificate that only the `racesow.org` zone
+presents, with the origin trusting only that certificate's CA. The nginx file
+already contains the commented zone-level lines (`ssl_client_certificate
+/etc/nginx/racesow-zone-origin-pull-ca.pem`, `ssl_verify_depth 2`) and an optional
+`X-Origin-Auth` shared-secret check. Nothing here is active until you do the
+steps below. Cloudflare's API details change, so check the Cloudflare docs
+("Authenticated Origin Pulls", "Set up zone-level / per-zone AOP") for the exact
+request body and plan requirements before running the calls.
+
+1. **Create the certificate** on a trusted machine (not the origin if avoidable).
+   A self-signed certificate is accepted for custom AOP, which also makes it its
+   own CA file:
+   ```
+   openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 825 \
+     -keyout racesow-aop.key -out racesow-aop.pem -subj "/CN=racesow.org origin pull"
+   chmod 600 racesow-aop.key
+   ```
+   Keep the key private. Back it up in the secrets store, never in git.
+2. **Upload it to the zone** with the API (needs a token with the zone SSL
+   permission). The endpoint is `POST /zones/{zone_id}/origin_tls_client_auth`
+   with the certificate and private key as PEM strings in `certificate` and
+   `private_key`. Check the Cloudflare docs for the exact schema. Note the
+   returned certificate `id`.
+2b. **Enable zone-level AOP** with
+   `PUT /zones/{zone_id}/origin_tls_client_auth/settings` (body `{"enabled": true}`,
+   confirm in the docs). Cloudflare then presents YOUR certificate for this zone
+   instead of the shared one. Per-hostname AOP is the alternative if you prefer
+   it. It uses a different endpoint, so follow the docs for that.
+3. **Install the CA on the origin** (public part only):
+   ```
+   sudo install -m 644 racesow-aop.pem /etc/nginx/racesow-zone-origin-pull-ca.pem
+   ```
+4. **Stage it without a lockout.** Keep BOTH CAs trusted during the switch by
+   concatenating them into the zone file:
+   `cat racesow-aop.pem /etc/nginx/cloudflare-origin-pull-ca.pem | sudo tee /etc/nginx/racesow-zone-origin-pull-ca.pem`
+   Then, in `deploy/nginx/racesow.conf`, comment out the two active
+   `ssl_client_certificate` / `ssl_verify_client` lines, uncomment the zone-level
+   trio, back up the live file, run `sudo nginx -t`, then
+   `sudo systemctl reload nginx`. Confirm the site still loads through
+   Cloudflare (temporary `add_header X-CF-Client-Verify $ssl_client_verify always;`
+   as in the sequence above shows `SUCCESS`).
+5. **Drop the shared CA.** Once Cloudflare is confirmed to present the zone
+   certificate, rewrite `/etc/nginx/racesow-zone-origin-pull-ca.pem` to contain
+   ONLY `racesow-aop.pem`, `nginx -t`, reload. Only now is the cross-tenant hole
+   closed.
+6. **Verify from a non-Cloudflare client** (any machine that is not behind
+   Cloudflare): a direct TLS connection with no client certificate must be
+   refused:
+   ```
+   curl -sk --resolve racesow.org:443:<origin-ip> -o /dev/null -w '%{http_code}\n' https://racesow.org/
+   ```
+   Expect `400` (the "No required SSL certificate was sent" page). Presenting
+   Cloudflare's shared AOP certificate (download it from the Cloudflare docs) must
+   also be refused after step 5. The public site through Cloudflare must still
+   return 200.
+7. **Optional shared-secret header.** In Cloudflare add a Transform Rule
+   (Modify Request Header, set static) `X-Origin-Auth: <random secret>` for the
+   zone. On the origin create `/etc/nginx/racesow-origin-auth.conf` (mode 0640,
+   root:www-data, NOT in git) containing
+   `map $http_x_origin_auth $racesow_origin_ok { default 0; "<random secret>" 1; }`,
+   uncomment the `include` near the top of `racesow.conf` and the
+   `if ($racesow_origin_ok = 0) { return 403; }` line in the 443 server,
+   `nginx -t`, reload. Enable the Transform Rule first. Otherwise every request
+   gets a 403. Note this blocks the admin/health probes that hit the origin
+   directly unless they also send the header.
+
+**Rollback:** restore the backed-up `racesow.conf` (or re-comment the zone-level
+lines and re-enable the two shared-CA lines), `sudo nginx -t`, reload. If
+Cloudflare is not presenting the zone certificate, the shared-CA lines work again
+immediately because Cloudflare keeps presenting the shared one until zone-level
+AOP is enabled. To undo it on Cloudflare, `PUT .../origin_tls_client_auth/settings`
+with `{"enabled": false}`.
+
 ## Firewall (UFW)
 
 - **443 open to all** — mTLS is the gate. Do **not** re-introduce a

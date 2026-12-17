@@ -1,12 +1,28 @@
 [Unit]
-Description=Racesow: refuse public rcon on the game port (WireGuard peer only)
+Description=Racesow: refuse public rcon on the game ports (Warsow 44400 + Warfork 44410; WireGuard peer only) - STOPGAP pattern filter
+# Docker must be up first (DOCKER-USER exists, nf_defrag loaded). Requires= also
+# propagates a docker stop/restart to this unit, so a docker restart re-applies
+# the rules instead of leaving them half-gone. (Docker does not normally flush
+# DOCKER-USER on restart, but it re-creates its own chains and the FORWARD jump;
+# re-applying is cheap and idempotent, so we do not rely on either behaviour.
+# Verify on the box: `iptables -S DOCKER-USER` after `systemctl restart docker`.)
 After=docker.service network-online.target
+Wants=network-online.target
 Requires=docker.service
+PartOf=docker.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# Install the repo checkout path your box uses; PORTS/ALLOW via an Environment= drop-in.
+# Tuning goes in a drop-in (systemctl edit racesow-rcon-firewall):
+#   [Service]
+#   Environment=PORTS="44400 44410"
+#   Environment=ALLOW="10.66.0.1 172.18.0.0/16"   # WG peer + same-box web/docker bridge if it needs rcon
+#   Environment=ALLOW6=
+#   Environment=IPV6=auto                          # auto | 0 | 1
+# NOTE: any sender not in ALLOW is dropped, including the same-box web container
+# (arrives from a docker bridge address). See the header of the script.
+# Install the repo checkout path your box uses.
 ExecStart=/opt/racesow/scripts/rcon-firewall.sh
 ExecStop=/opt/racesow/scripts/rcon-firewall.sh --remove
 

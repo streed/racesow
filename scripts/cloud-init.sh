@@ -60,7 +60,12 @@ if [ -z "${RACESOW_DIR:-}" ]; then
     if [ -f "${_self_root}/scripts/setup.sh" ]; then RACESOW_DIR="${_self_root}"; else RACESOW_DIR="/opt/racesow"; fi
 fi
 RACESOW_REPO="${RACESOW_REPO:-https://github.com/streed/racesow.git}"
+# SECURITY: the default tracks the moving `main` branch, so whatever lands there
+# next is built and run as root-adjacent code on this box. PRODUCTION SHOULD PIN
+# RACESOW_REF to a release tag or a full commit SHA. Set RACESOW_REQUIRE_PIN=1
+# to make an unpinned ref (a branch name) a hard error.
 RACESOW_REF="${RACESOW_REF:-main}"
+RACESOW_REQUIRE_PIN="${RACESOW_REQUIRE_PIN:-0}"
 case "${RACESOW_MODE}" in agent|full) ;; *) die "RACESOW_MODE must be agent or full (got '${RACESOW_MODE}')" ;; esac
 [ "${RACESOW_USER}" != "root" ] || die "RACESOW_USER must be an unprivileged account, not root"
 
@@ -84,13 +89,23 @@ log "installing base packages (git, git-lfs, clamav, curl, unzip)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq sudo ca-certificates curl unzip git git-lfs clamav clamav-freshclam
-# Docker via the official convenience script: the docker-compose-v2 / docker-buildx
-# apt packages only exist on newer releases (Ubuntu 24.04+/Debian 12+), whereas
-# get.docker.com installs docker-ce + the compose & buildx plugins across every
-# supported Ubuntu/Debian version.
+# Docker from Docker's official apt repository (the documented install method).
+# Deliberately NOT `curl get.docker.com | sh`: that executes an unauthenticated
+# remote script as root. Here the repo is trusted through a signing key and apt
+# verifies every package. Targets Ubuntu/Debian (the only distros this script's
+# apt-get path supports); docker-ce brings the compose v2 + buildx plugins.
 if ! command -v docker >/dev/null 2>&1; then
-    log "installing Docker (get.docker.com — portable across Ubuntu/Debian releases)"
-    curl -fsSL https://get.docker.com | sh
+    . /etc/os-release
+    case "${ID}" in ubuntu|debian) ;; *) die "Docker install supports Ubuntu/Debian only (got '${ID}') - install Docker + compose v2 yourself and re-run" ;; esac
+    [ -n "${VERSION_CODENAME:-}" ] || die "cannot determine the distro codename from /etc/os-release"
+    log "installing Docker from the official apt repository (download.docker.com/linux/${ID})"
+    install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL "https://download.docker.com/linux/${ID}/gpg" -o /etc/apt/keyrings/docker.asc
+    chmod a+r /etc/apt/keyrings/docker.asc
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/${ID} ${VERSION_CODENAME} stable" \
+        > /etc/apt/sources.list.d/docker.list
+    apt-get update -qq
+    apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 fi
 systemctl enable --now docker >/dev/null 2>&1 || true
 docker compose version >/dev/null 2>&1 || die "docker compose v2 plugin missing after install"
@@ -126,6 +141,13 @@ else
     mkdir -p "$(dirname -- "${RACESOW_DIR}")"
     git clone --quiet "${RACESOW_REPO}" "${RACESOW_DIR}"
     git -C "${RACESOW_DIR}" checkout --quiet "${RACESOW_REF}" || die "could not check out ref '${RACESOW_REF}' from ${RACESOW_REPO}"
+fi
+if [[ ! "${RACESOW_REF}" =~ ^[0-9a-f]{40}$ ]] \
+   && ! git -C "${RACESOW_DIR}" show-ref --verify --quiet "refs/tags/${RACESOW_REF}"; then
+    if [ "${RACESOW_REQUIRE_PIN}" = 1 ]; then
+        die "RACESOW_REQUIRE_PIN=1 but RACESOW_REF='${RACESOW_REF}' is neither a tag nor a full commit SHA"
+    fi
+    log "WARNING: RACESOW_REF='${RACESOW_REF}' is a moving ref - pin it to a tag or full commit SHA for production"
 fi
 chown -R "${RACESOW_USER}:${RACESOW_USER}" "${RACESOW_DIR}"
 [ -f "${RACESOW_DIR}/scripts/setup.sh" ] || die "${RACESOW_DIR} is not a Racesow checkout (no scripts/setup.sh)"

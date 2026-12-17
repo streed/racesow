@@ -60,7 +60,7 @@ services:
         condition: service_healthy
     environment:
       PORT: "8080"
-      DATABASE_URL: "postgres://racesow:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/racesow"
+      DATABASE_URL: "${WEB_DATABASE_URL:-postgres://racesow:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/racesow}"
       PUBLIC_ORIGIN: "https://racesow.org"
       # Shares the same Redis as the base web replica (see docker-compose.yml).
       REDIS_URL: "redis://redis:6379"

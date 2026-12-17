@@ -199,6 +199,7 @@ def run_job(conn, job, out_root, planner, builder, q3map2=None, store=None):
     source, editor_spec = (list(rest) + [None, None])[:2]
     if source == "editor":
         log.info("job %s: checking an editor spec", job_id)
+        rules = EDITOR_RULES
         if isinstance(editor_spec, str):
             editor_spec = json.loads(editor_spec)
         spec, problems = check_editor_spec(editor_spec, token)
@@ -212,6 +213,7 @@ def run_job(conn, job, out_root, planner, builder, q3map2=None, store=None):
             return "failed"
     else:
         log.info("job %s: planning %r", job_id, description[:80])
+        rules = "strict"   # a described map is never looked at: the strict tier
         calls = []
         try:
             spec, attempts = planner(description, log=lambda m: log.info("job %s: %s", job_id, m),
@@ -237,7 +239,10 @@ def run_job(conn, job, out_root, planner, builder, q3map2=None, store=None):
     out = os.path.join(out_root, token)
     try:
         log.info("job %s: building %s", job_id, spec["name"])
-        pk3, report = builder(spec, out, q3map2=q3map2)
+        # Build under the tier the spec was checked with: an editor course the
+        # open tier accepted would otherwise be refused (or laid out
+        # differently) by build()'s strict default.
+        pk3, report = builder(spec, out, q3map2=q3map2, rules=rules)
         # The web serves the preview under a fixed name, so no path in a URL
         # ever has to carry the map name.
         shutil.copyfile(os.path.join(out, spec["name"] + ".svg"), os.path.join(out, "plan.svg"))

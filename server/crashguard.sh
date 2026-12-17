@@ -85,32 +85,53 @@ CG_STATE=""
 # streams land in `docker logs` either way.
 cg_log() { echo ">> crashguard: $*" >&2; }
 
+# Control characters for the tap, computed ONCE here at source time so the tap
+# itself never forks.
+CG_ESC="$(printf '\033')"
+CG_CR="$(printf '\r')"
+
 # --- console tap -------------------------------------------------------------
 # BUILTIN-ONLY. See the zombie note in the header before adding anything here:
 # no pipelines, no command substitution, no external binaries.
 cg_scan_line() {
+    # ANCHORED to the engine's line shape. Both lines are Com_Printf output that
+    # begins at column 0 (qcommon/common.c: "SpawnServer: %s\n" in SV_SpawnServer,
+    # "********************\nERROR: %s\n..." in Com_Error, so ERROR: starts its
+    # own line). Chat reaches the console as "<name>^2: <text>" (G_ChatMsg), and
+    # Sys_AnsiColorPrint turns that ^2 into ESC[32m BEFORE the ": ", so a chat
+    # line can never start with "SpawnServer: " or "ERROR: " and a substring match
+    # let any player forge the breadcrumb (quarantining an innocent map, or
+    # masking a real bad one).
     case "$1" in
-        *"SpawnServer: "*)
-            _cg_m="${1##*SpawnServer: }"
+        "SpawnServer: "*)
+            _cg_r="${1#SpawnServer: }"
             # The engine writes ANSI colour escapes when stdout is a tty (and
             # both compose files allocate one), so the name really arrives as
             # "wamphi1<ESC>[0m". Cut at the first character that cannot appear
             # in a map name: that handles the escape, a trailing field and a
             # stray CR in one builtin expansion, with no fork. Getting this
-            # wrong is silent and total — a quarantine keyed on "wamphi1<ESC>[0m"
+            # wrong is silent and total - a quarantine keyed on "wamphi1<ESC>[0m"
             # matches no pool entry, so the bad map is never actually skipped.
-            _cg_m="${_cg_m%%[!a-zA-Z0-9_.-]*}"
+            _cg_m="${_cg_r%%[!a-zA-Z0-9_.-]*}"
+            # What follows the name must be nothing the engine does not emit:
+            # empty, CR, or the ESC[0m reset (optionally then CR). Anything else
+            # (a space, a second field) is not an engine line.
+            _cg_t="${_cg_r#"${_cg_m}"}"
+            case "${_cg_t}" in
+                ""|"${CG_CR}"|"${CG_ESC}[0m"|"${CG_ESC}[0m${CG_CR}") ;;
+                *) _cg_m="" ;;
+            esac
             # Never clobber a good breadcrumb with a malformed line.
             if [ -n "${_cg_m}" ]; then
                 printf '%s\n' "${_cg_m}" > "${CG_RUN}/loading" 2>/dev/null
                 : > "${CG_RUN}/lasterr" 2>/dev/null
             fi
             ;;
-        *"ERROR: "*)
+        "ERROR: "*)
             # Keep the FIRST error after a load began; later ones are usually
             # teardown noise and the first is the cause.
             [ -s "${CG_RUN}/lasterr" ] || \
-                printf '%s\n' "${1#*ERROR: }" > "${CG_RUN}/lasterr" 2>/dev/null
+                printf '%s\n' "${1#ERROR: }" > "${CG_RUN}/lasterr" 2>/dev/null
             ;;
     esac
 }

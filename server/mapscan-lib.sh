@@ -30,6 +30,15 @@
 # mount (the racelog volume) so it survives a container recreate; if it cannot
 # be written the scan still works, it just stops saving anything.
 
+# THE map-name allow-list, one predicate for every consumer: stdin is one name
+# per line, stdout keeps only the names that are safe to put in `map <name>` and
+# `set g_maplist "..."`. It is a FILTER (never fails: a grep that drops
+# everything exits 1, which would abort a `set -e` entrypoint). The web
+# (web/mapname.js) and the gametype (RACE_MapNameOk) use the same charset.
+mapname_filter() {
+    { grep -iE '^[a-z0-9][]a-z0-9_.!#^`~+=@(),[-]{0,63}$' | grep -v '\.\.'; } || true
+}
+
 # The map names inside one pack, one per line.
 pack_maps() {
     # A pack that is truncated, still being written, or simply not a zip makes
@@ -40,7 +49,7 @@ pack_maps() {
     # names in the same allowlist the web (web/mapname.js) and the gametype
     # (RACE_MapNameOk) use; a pack with a bad name is simply not offered.
     unzip -Z1 "$1" 2>/dev/null | sed -n 's#^maps/\([^/]*\)\.bsp$#\1#p' \
-        | grep -iE '^[a-z0-9][]a-z0-9_.!#^`~+=@(),[-]{0,63}$' | grep -v '\.\.' || true
+        | mapname_filter
 }
 
 # Print every installed map name, using and refreshing INSTALLED_CACHE.
@@ -161,7 +170,12 @@ installed_maps() {
     # Third field of every record is the space-separated map list. A pool of
     # packs that contain no maps at all filters down to nothing, which is a
     # non-zero grep, not an error.
-    cut -d"$(printf '\t')" -f3 "${_new}" | tr ' ' '\n' | grep -v '^$' | sort -u || true
+    #
+    # The allow-list runs HERE, on the final output, and not only when a pack is
+    # read: a cache hit is copied verbatim from INSTALLED_CACHE, a file on a
+    # writable volume, so a poisoned line (`x";quit;"`) would otherwise reach
+    # `set g_maplist "..."` in env.cfg. Nothing un-vetted can be emitted.
+    cut -d"$(printf '\t')" -f3 "${_new}" | tr ' ' '\n' | grep -v '^$' | mapname_filter | sort -u || true
     rm -f "${_idx}" "${_hit}" "${_miss}" "${_new}"
 }
 

@@ -17,6 +17,10 @@ User=root
 WorkingDirectory=__RACESOW_DIR__
 EnvironmentFile=-__RACESOW_DIR__/.env
 ExecStart=__RACESOW_DIR__/scripts/ingest-demos.sh
-TimeoutStartSec=0
+# Bounded: a wedged docker/clamscan/rsync must not block every later timer tick
+# (the script itself is single-instance and caps each parse at DEMO_PARSE_TIMEOUT).
+# Sandboxing (ProtectSystem/PrivateTmp) is left off on purpose: the job must write
+# under __RACESOW_DIR__, the SFTP jail dirs, /var/tmp and talk to the docker socket.
+TimeoutStartSec=30min
 Nice=10
 IOSchedulingClass=idle

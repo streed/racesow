@@ -45,4 +45,15 @@ WORKDIR /opt/tools/mapgen
 RUN python3 -c "import build, sys; sys.exit(0 if build.find_q3map2() else 1)" \
     && python3 test_mapgen.py \
     && rm -rf __pycache__ ../mapfix/__pycache__
+# Run as an unprivileged user. The worker needs only /tmp (build.py's work dir),
+# MAPGEN_DIR and the map store, and nothing in the image is written at runtime
+# (no .pyc: the tree is root-owned). 10001 is deliberately not the game
+# servers' uid 999; the operator makes MAPGEN_DIR and the store writable by it
+# (see docker-compose.yml). CLI use with --user "$(id -u):$(id -g)" still works:
+# HOME=/tmp is writable by any uid, and /out is the caller's own mount.
+RUN groupadd --gid 10001 mapgen \
+    && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /tmp \
+        --shell /usr/sbin/nologin mapgen
+ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1
+USER 10001:10001
 ENTRYPOINT ["python3", "/opt/tools/mapgen/mapgen.py"]
