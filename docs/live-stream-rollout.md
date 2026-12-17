@@ -108,6 +108,14 @@ image; `docker compose up -d warsow-race` on the prior `warsow-race` image tag
    - Game tick/snapshot rate steady (`sv_pps` honored; no stutter reports).
    - `mpstat -P ALL 2` — game cores NOT saturated by the encoder; capture stays on its cores.
    - `du -sh /dev/shm/hls` stays ~small (delete_segments working).
+   - **Reboot-proof the HLS dir.** `/dev/shm` is RAM: a reboot wipes it, and Docker
+     then recreates the bind source as `root:root 755`, so the non-root `wtv`
+     capture fails `mkdir /hls/<stream>` forever (`Permission denied`; ffmpeg never
+     starts, so the "ffmpeg died; restart" log loop is only a symptom). Both
+     streams were dead from the 2026-11-30 reboots to 2026-12-17 this way. Install
+     on every capture box: `sudo cp systemd/tmpfiles.d/racesow-hls.conf /etc/tmpfiles.d/
+     && sudo systemd-tmpfiles --create`. If it already happened: fix the mode, then
+     `docker restart warsow-tv-capture` (the mkdir runs once at start, not in the loop).
    - Stream reachable: `curl -I https://racesow.org/hls/eu/index.m3u8` (200, not 400).
    - **NO-GO** ⇒ lower WIDTH/HEIGHT/FPS/VBITRATE, tighten `--cpuset-cpus`, or
      `docker rm -f warsow-tv-capture` (stream stops; game untouched) and revisit
